@@ -81,11 +81,13 @@ export const PineconeExplorer: React.FC<PineconeExplorerProps> = ({ beginnerMode
         setMemoryState(data);
         return;
       }
+      setMemoryState(defaultMemory);
     } catch {
       // Graceful fallback to defaultMemory
+      setMemoryState(defaultMemory);
+    } finally {
+      setLoading(false);
     }
-    setMemoryState(defaultMemory);
-    setLoading(false);
   };
 
   const handleAddMemory = async (e: React.FormEvent) => {

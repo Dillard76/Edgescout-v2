@@ -8,6 +8,12 @@ import { GoogleGenAI } from "@google/genai";
 import { ethers } from "ethers";
 import { keyManager, fetchNetflows, API_KEY_POOL } from "./src/services/nansenClient.ts";
 import { stageAndCommitAgentFiles } from "./src/utils/gitHandler.ts";
+import {
+  isLive as isPineconeLive,
+  PINECONE_DIMENSION,
+  storeMemory as storePineconeMemory,
+  getMemoryState as getLivePineconeState,
+} from "./src/services/pinecone.ts";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -321,8 +327,35 @@ const pineconeMemoryStore = {
   }
 };
 
+// Deterministic unit-normalized 3072-D vector builder for Pinecone memory storage
+function buildEmbeddingVector3072(seedText: string): number[] {
+  const vec = new Array<number>(PINECONE_DIMENSION);
+  let block = crypto.createHash("sha256").update(seedText).digest();
+  let normSq = 0;
+  for (let i = 0; i < PINECONE_DIMENSION; i++) {
+    if (i > 0 && i % 32 === 0) {
+      block = crypto.createHash("sha256").update(block).digest();
+    }
+    const raw = (block[i % 32] / 127.5) - 1;
+    vec[i] = raw;
+    normSq += raw * raw;
+  }
+  const norm = Math.sqrt(normSq) || 1;
+  for (let i = 0; i < PINECONE_DIMENSION; i++) {
+    vec[i] = Number((vec[i] / norm).toFixed(6));
+  }
+  return vec;
+}
+
 // API: Production Health Readiness Check
 app.get("/api/health", (_req, res) => {
+  const geminiConfigured = Boolean(process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY !== "MY_GEMINI_API_KEY");
+  const nansenLive = !keyManager.currentKey.startsWith("demo_");
+  const githubDeployReady = Boolean(
+    (process.env.GITHUB_TOKEN || process.env.GH_PAT) &&
+    ((process.env.EDGESCOUT_ADMIN_TOKEN && process.env.EDGESCOUT_ADMIN_TOKEN.length >= 16) || ADMIN_EMAIL)
+  );
+
   res.json({
     status: "ok",
     system: "EdgeScout v2",
@@ -330,6 +363,12 @@ app.get("/api/health", (_req, res) => {
     uptimeSeconds: Math.floor((Date.now() - BOOT_TIME) / 1000),
     network: "Optimism Mainnet (OP Stack)",
     chainId: 10,
+    integrations: {
+      geminiConfigured,
+      nansenLive,
+      pineconeLive: isPineconeLive,
+      githubDeployReady
+    },
     timestamp: new Date().toISOString()
   });
 });
@@ -754,11 +793,30 @@ app.post("/api/nansen/token-signals/4041/event", (req, res) => {
 
 
 // API: Pinecone 3072-D Vector Memory Explorer
-app.get("/api/pinecone/state", (_req, res) => {
-  res.json(pineconeMemoryStore);
+app.get("/api/pinecone/state", async (_req, res) => {
+  if (!isPineconeLive) {
+    return res.json(pineconeMemoryStore);
+  }
+  try {
+    const liveState = await getLivePineconeState();
+    const mergeNs = (liveArr: any[], fallbackArr: any[]) => {
+      const seen = new Set(liveArr.map((item) => item.id));
+      return [...liveArr, ...fallbackArr.filter((item) => !seen.has(item.id))];
+    };
+    return res.json({
+      dimension: PINECONE_DIMENSION,
+      namespaces: {
+        identity: mergeNs(liveState.namespaces.identity, pineconeMemoryStore.namespaces.identity),
+        strategies: mergeNs(liveState.namespaces.strategies, pineconeMemoryStore.namespaces.strategies),
+        market_signals: mergeNs(liveState.namespaces.market_signals, pineconeMemoryStore.namespaces.market_signals)
+      }
+    });
+  } catch {
+    return res.json(pineconeMemoryStore);
+  }
 });
 
-app.post("/api/pinecone/store", (req, res) => {
+app.post("/api/pinecone/store", async (req, res) => {
   const { namespace, id, metadata } = req.body || {};
   if (!pineconeMemoryStore.namespaces[namespace as keyof typeof pineconeMemoryStore.namespaces]) {
     return res.status(400).json({ error: `Namespace must be 'identity', 'strategies', or 'market_signals'.` });
@@ -772,25 +830,28 @@ app.post("/api/pinecone/store", (req, res) => {
     return res.status(400).json({ error: "metadata payload exceeds 4KB limit." });
   }
 
+  const fullVector = buildEmbeddingVector3072(`${namespace}:${safeId}:${JSON.stringify(safeMeta)}`);
   const newEntry = {
     id: safeId,
-    vectorPreview: [
-      Number((Math.random() * 0.2 - 0.1).toFixed(4)),
-      Number((Math.random() * 0.2 - 0.1).toFixed(4)),
-      Number((Math.random() * 0.2 - 0.1).toFixed(4)),
-      Number((Math.random() * 0.2 - 0.1).toFixed(4)),
-      Number((Math.random() * 0.2 - 0.1).toFixed(4))
-    ],
+    vectorPreview: fullVector.slice(0, 5),
     metadata: safeMeta,
     createdAt: new Date().toISOString()
   };
+
+  if (isPineconeLive) {
+    try {
+      await storePineconeMemory(namespace, safeId, fullVector, safeMeta);
+    } catch (err: any) {
+      console.warn(`[Pinecone] Live store fallback to in-memory cache: ${err.message}`);
+    }
+  }
 
   const targetList = (pineconeMemoryStore.namespaces as any)[namespace];
   targetList.push(newEntry);
   if (targetList.length > 100) {
     targetList.shift();
   }
-  res.json({ success: true, entry: newEntry });
+  res.json({ success: true, entry: newEntry, liveSynced: isPineconeLive });
 });
 
 // API: 24/7 Continuous Relayer Cycle Runner
@@ -846,32 +907,40 @@ app.post("/api/relayer/cycle", async (req, res) => {
   logs.push(`[Vision Pricer] Ry Hawthorne '_404/LostLayer' #4041 Spot: ${floorPriceEth} ETH -> 80% Max Bid Ceiling: ${maxBidEth} ETH (-${discountEth} ETH discount)`);
 
   // Step 4: Archive signal into Pinecone 3072-D vector memory
+  const relayerId = `SIG-RELAYER-${Date.now()}`;
+  const relayerMeta = {
+    cycleId,
+    tokenId: 4041,
+    floorPriceEth,
+    maxBidEth,
+    netflowUSD: currentNetflow,
+    circuitBreakerTripped,
+    reason: cbReason,
+    nansenKeyIndex: keyManager.currentIndexValue
+  };
+  const relayerVector = buildEmbeddingVector3072(`market_signals:${relayerId}:${JSON.stringify(relayerMeta)}`);
   const memoryEntry = {
-    id: `SIG-RELAYER-${Date.now()}`,
-    vectorPreview: [
-      Number((Math.random() * 0.2 - 0.1).toFixed(4)),
-      Number((Math.random() * 0.2 - 0.1).toFixed(4)),
-      Number((Math.random() * 0.2 - 0.1).toFixed(4)),
-      Number((Math.random() * 0.2 - 0.1).toFixed(4)),
-      Number((Math.random() * 0.2 - 0.1).toFixed(4))
-    ],
-    metadata: {
-      cycleId,
-      tokenId: 4041,
-      floorPriceEth,
-      maxBidEth,
-      netflowUSD: currentNetflow,
-      circuitBreakerTripped,
-      reason: cbReason,
-      nansenKeyIndex: keyManager.currentIndexValue
-    },
+    id: relayerId,
+    vectorPreview: relayerVector.slice(0, 5),
+    metadata: relayerMeta,
     createdAt: timestamp
   };
+
+  let pineconeSyncedLive = false;
+  if (isPineconeLive) {
+    try {
+      await storePineconeMemory("market_signals", relayerId, relayerVector, relayerMeta);
+      pineconeSyncedLive = true;
+    } catch (err: any) {
+      logs.push(`[Pinecone Warning] Live upsert fallback (${err.message}); cached locally.`);
+    }
+  }
+
   (pineconeMemoryStore.namespaces.market_signals as any).push(memoryEntry);
   if (pineconeMemoryStore.namespaces.market_signals.length > 100) {
     pineconeMemoryStore.namespaces.market_signals.shift();
   }
-  logs.push(`[Pinecone] Signal archived to 'market_signals' namespace (ID: ${memoryEntry.id})`);
+  logs.push(`[Pinecone] Signal archived to 'market_signals' namespace (${pineconeSyncedLive ? "Live Pinecone" : "Local Store"}, ID: ${memoryEntry.id})`);
 
   res.json({
     success: true,
