@@ -57,10 +57,13 @@ export async function testConnection(): Promise<boolean> {
     await getDocFromServer(doc(db, "test", "connection"));
     return true;
   } catch (error) {
-    if (error instanceof Error && error.message.includes("the client is offline")) {
+    const message = error instanceof Error ? error.message : String(error);
+    const code = (error as { code?: string } | null)?.code || "";
+    if (message.includes("the client is offline") || code === "unavailable") {
       console.warn("Firestore client is offline. Verify configuration.");
+      return false;
     }
-    return false;
+    return code === "permission-denied" || message.toLowerCase().includes("insufficient permissions");
   }
 }
 

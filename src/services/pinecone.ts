@@ -39,11 +39,56 @@ export const PINECONE_NAMESPACES: PineconeNamespace[] = [
   "market_signals",
 ];
 
-const RAW_API_KEY = getEnvVar("PINECONE_API_KEY") || "";
+function sanitizeApiKey(raw: string | undefined): string {
+  if (!raw) return "";
+  return raw.trim().replace(/^["']+|["']+$/g, "").trim();
+}
 
-export const isLive: boolean =
-  RAW_API_KEY.length > 0 && !RAW_API_KEY.startsWith("demo_");
+function isPlaceholderKey(key: string): boolean {
+  if (!key) return true;
+  const lower = key.toLowerCase();
+  return (
+    lower.startsWith("demo_") ||
+    lower.startsWith("my_") ||
+    lower.startsWith("your_") ||
+    lower.startsWith("your-") ||
+    lower.includes("placeholder") ||
+    lower.includes("example") ||
+    lower === "changeme"
+  );
+}
+
+const RAW_API_KEY = sanitizeApiKey(getEnvVar("PINECONE_API_KEY"));
+
+let authRejected = false;
+let lastAuthErrorStatus: number | null = null;
+
+export const isLive: boolean = !isPlaceholderKey(RAW_API_KEY);
 export const isDemo: boolean = !isLive;
+
+export function isPineconeLive(): boolean {
+  return isLive && !authRejected;
+}
+
+export function isPineconeAuthRejected(): boolean {
+  return authRejected;
+}
+
+export function getPineconeDiagnostics() {
+  const matchingEnvNames =
+    typeof process !== "undefined" && process.env
+      ? Object.keys(process.env).filter((k) => /pine|cone/i.test(k))
+      : [];
+  return {
+    indexName: PINECONE_INDEX_NAME,
+    keyConfigured: isLive,
+    hasPcskPrefix: RAW_API_KEY.startsWith("pcsk_"),
+    keyLength: RAW_API_KEY.length,
+    authRejected,
+    lastAuthErrorStatus,
+    matchingEnvNames,
+  };
+}
 
 export function maskedApiKey(): string {
   if (!RAW_API_KEY) return "NONE";
@@ -137,10 +182,25 @@ function toEntry(vector: StoredVector): PineconeEntry {
 
 let cachedIndexHost: string | null = null;
 
+function handleAuthRejection(status: number): never {
+  if (!authRejected) {
+    authRejected = true;
+    lastAuthErrorStatus = status;
+    cachedIndexHost = null;
+    console.log(
+      `[Pinecone] Live API key rejected (HTTP ${status}); falling back to local 3072-D vector store.`
+    );
+  }
+  throw new PineconeError(status, "Pinecone API key rejected; local fallback active");
+}
+
 async function getIndexHost(): Promise<string> {
   if (cachedIndexHost) return cachedIndexHost;
   const url = `https://api.pinecone.io/indexes/${PINECONE_INDEX_NAME}`;
   const res = await fetch(url, { headers: { "Api-Key": RAW_API_KEY } });
+  if (res.status === 401 || res.status === 403) {
+    handleAuthRejection(res.status);
+  }
   if (!res.ok) {
     throw new PineconeError(res.status, await res.text());
   }
@@ -172,6 +232,9 @@ async function pineconeFetch(
         },
       });
       if (res.ok) return await res.json();
+      if (res.status === 401 || res.status === 403) {
+        handleAuthRejection(res.status);
+      }
       if (res.status === 429 || res.status >= 500) {
         const backoff = 500 * (attempt + 1);
         console.warn(
@@ -197,7 +260,7 @@ async function pineconeFetch(
 // ---------------------------------------------------------------------------
 
 export async function describeIndexStats(): Promise<PineconeIndexStats> {
-  if (isDemo) {
+  if (!isPineconeLive()) {
     const namespaces: Record<string, { vectorCount: number }> = {};
     let total = 0;
     for (const ns of PINECONE_NAMESPACES) {
@@ -224,7 +287,7 @@ export async function upsertVectors(
   vectors: PineconeVector[]
 ): Promise<{ upsertedCount: number }> {
   vectors.forEach((v) => assertDimension(v.values));
-  if (isDemo) {
+  if (!isPineconeLive()) {
     const now = new Date().toISOString();
     for (const v of vectors) {
       demoStore.set(demoKey(namespace, v.id), {
@@ -254,7 +317,7 @@ export async function queryVectors(
   includeValues = false
 ): Promise<PineconeQueryResponse> {
   assertDimension(vector);
-  if (isDemo) {
+  if (!isPineconeLive()) {
     const matches = [...demoStore.values()]
       .filter((v) => v.namespace === namespace)
       .map((v) => ({
@@ -286,7 +349,7 @@ export async function fetchVectors(
   ids: string[]
 ): Promise<PineconeVector[]> {
   if (ids.length === 0) return [];
-  if (isDemo) {
+  if (!isPineconeLive()) {
     return ids
       .map((id) => demoStore.get(demoKey(namespace, id)))
       .filter(Boolean)
@@ -309,7 +372,7 @@ export async function deleteVectors(
   ids: string[]
 ): Promise<{ deletedCount: number }> {
   if (ids.length === 0) return { deletedCount: 0 };
-  if (isDemo) {
+  if (!isPineconeLive()) {
     let deleted = 0;
     for (const id of ids) {
       if (demoStore.delete(demoKey(namespace, id))) deleted++;
@@ -327,7 +390,7 @@ async function listVectorIds(
   namespace: PineconeNamespace,
   limit = 100
 ): Promise<string[]> {
-  if (isDemo) {
+  if (!isPineconeLive()) {
     return [...demoStore.values()]
       .filter((v) => v.namespace === namespace)
       .map((v) => v.id)
@@ -369,6 +432,12 @@ export async function getMemoryState(): Promise<PineconeState> {
     namespaces: { identity: [], strategies: [], market_signals: [] },
   };
   for (const ns of PINECONE_NAMESPACES) {
+    if (!isPineconeLive()) {
+      state.namespaces[ns] = [...demoStore.values()]
+        .filter((v) => v.namespace === ns)
+        .map(toEntry);
+      continue;
+    }
     try {
       const ids = await listVectorIds(ns);
       const vectors = await fetchVectors(ns, ids);
@@ -379,6 +448,10 @@ export async function getMemoryState(): Promise<PineconeState> {
         createdAt: new Date().toISOString(),
       }));
     } catch (err: any) {
+      if (authRejected) {
+        state.namespaces[ns] = [];
+        break;
+      }
       console.warn(
         `[Pinecone] Could not list /${ns} (${err.message}). Returning an empty namespace.`
       );

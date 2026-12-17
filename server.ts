@@ -9,7 +9,9 @@ import { ethers } from "ethers";
 import { keyManager, fetchNetflows, API_KEY_POOL } from "./src/services/nansenClient.ts";
 import { stageAndCommitAgentFiles } from "./src/utils/gitHandler.ts";
 import {
-  isLive as isPineconeLive,
+  isPineconeLive,
+  isPineconeAuthRejected,
+  getPineconeDiagnostics,
   PINECONE_DIMENSION,
   storeMemory as storePineconeMemory,
   getMemoryState as getLivePineconeState,
@@ -366,7 +368,9 @@ app.get("/api/health", (_req, res) => {
     integrations: {
       geminiConfigured,
       nansenLive,
-      pineconeLive: isPineconeLive,
+      pineconeLive: isPineconeLive(),
+      pineconeFallbackActive: isPineconeAuthRejected(),
+      pinecone: getPineconeDiagnostics(),
       githubDeployReady
     },
     timestamp: new Date().toISOString()
@@ -794,11 +798,14 @@ app.post("/api/nansen/token-signals/4041/event", (req, res) => {
 
 // API: Pinecone 3072-D Vector Memory Explorer
 app.get("/api/pinecone/state", async (_req, res) => {
-  if (!isPineconeLive) {
+  if (!isPineconeLive()) {
     return res.json(pineconeMemoryStore);
   }
   try {
     const liveState = await getLivePineconeState();
+    if (!isPineconeLive()) {
+      return res.json(pineconeMemoryStore);
+    }
     const mergeNs = (liveArr: any[], fallbackArr: any[]) => {
       const seen = new Set(liveArr.map((item) => item.id));
       return [...liveArr, ...fallbackArr.filter((item) => !seen.has(item.id))];
@@ -838,9 +845,11 @@ app.post("/api/pinecone/store", async (req, res) => {
     createdAt: new Date().toISOString()
   };
 
-  if (isPineconeLive) {
+  let liveSynced = false;
+  if (isPineconeLive()) {
     try {
       await storePineconeMemory(namespace, safeId, fullVector, safeMeta);
+      liveSynced = isPineconeLive();
     } catch (err: any) {
       console.warn(`[Pinecone] Live store fallback to in-memory cache: ${err.message}`);
     }
@@ -851,7 +860,7 @@ app.post("/api/pinecone/store", async (req, res) => {
   if (targetList.length > 100) {
     targetList.shift();
   }
-  res.json({ success: true, entry: newEntry, liveSynced: isPineconeLive });
+  res.json({ success: true, entry: newEntry, liveSynced });
 });
 
 // API: 24/7 Continuous Relayer Cycle Runner
@@ -927,10 +936,10 @@ app.post("/api/relayer/cycle", async (req, res) => {
   };
 
   let pineconeSyncedLive = false;
-  if (isPineconeLive) {
+  if (isPineconeLive()) {
     try {
       await storePineconeMemory("market_signals", relayerId, relayerVector, relayerMeta);
-      pineconeSyncedLive = true;
+      pineconeSyncedLive = isPineconeLive();
     } catch (err: any) {
       logs.push(`[Pinecone Warning] Live upsert fallback (${err.message}); cached locally.`);
     }
