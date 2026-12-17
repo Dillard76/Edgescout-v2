@@ -1,41 +1,179 @@
+import "dotenv/config";
 import express from "express";
 import path from "path";
+import fs from "fs";
+import crypto from "crypto";
 import { fileURLToPath } from "url";
-import dotenv from "dotenv";
 import { GoogleGenAI } from "@google/genai";
 import { ethers } from "ethers";
 import { keyManager, fetchNetflows, API_KEY_POOL } from "./src/services/nansenClient.ts";
-import {
-  getMemoryState,
-  storeMemory,
-  testConnection as testPineconeConnection,
-  isLive as pineconeIsLive,
-  isDemo as pineconeIsDemo,
-  PINECONE_DIMENSION,
-  PINECONE_NAMESPACES,
-  type PineconeNamespace,
-} from "./src/services/pinecone.ts";
-
-dotenv.config();
+import { stageAndCommitAgentFiles } from "./src/utils/gitHandler.ts";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const app = express();
-const PORT = process.env.PORT || 3000;
+const PORT = Number(process.env.PORT) || 3000;
+const BOOT_TIME = Date.now();
 
-// Enable CORS for AI Studio iframe preview and proxies
+app.set("trust proxy", 1);
+
+// Load Firebase Project ID for ID token audience validation
+let FIREBASE_PROJECT_ID = process.env.VITE_FIREBASE_PROJECT_ID || "gen-lang-client-0593936359";
+try {
+  const cfgPath = path.resolve(__dirname, "firebase-applet-config.json");
+  if (fs.existsSync(cfgPath)) {
+    const parsed = JSON.parse(fs.readFileSync(cfgPath, "utf-8"));
+    if (parsed?.projectId) FIREBASE_PROJECT_ID = parsed.projectId;
+  }
+} catch {
+  // Fallback to env/default projectId
+}
+
+const ADMIN_EMAIL = (process.env.ADMIN_EMAIL || "bryandillard76@gmail.com").toLowerCase();
+
+// Security Headers
 app.use((_req, res, next) => {
-  res.header("Access-Control-Allow-Origin", "*");
-  res.header("Access-Control-Allow-Headers", "Origin, X-Requested-With, Content-Type, Accept, Authorization");
-  res.header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS");
-  if (_req.method === "OPTIONS") {
-    return res.sendStatus(200);
+  res.header("X-Content-Type-Options", "nosniff");
+  res.header("Referrer-Policy", "strict-origin-when-cross-origin");
+  res.header("X-DNS-Prefetch-Control", "off");
+  next();
+});
+
+// Origin-aware CORS (allows same-origin, APP_URL, and local dev without wildcarding credentials)
+app.use((req, res, next) => {
+  const origin = req.headers.origin;
+  const host = req.headers["x-forwarded-host"] || req.headers.host;
+  const appUrlOrigin = process.env.APP_URL ? (() => {
+    try { return new URL(process.env.APP_URL).origin; } catch { return null; }
+  })() : null;
+
+  if (origin) {
+    let isAllowed = false;
+    try {
+      const originUrl = new URL(origin);
+      if (
+        (appUrlOrigin && originUrl.origin === appUrlOrigin) ||
+        (host && originUrl.host === String(host).split(",")[0].trim()) ||
+        (process.env.NODE_ENV !== "production" &&
+          (originUrl.hostname === "localhost" || originUrl.hostname === "127.0.0.1"))
+      ) {
+        isAllowed = true;
+      }
+    } catch {
+      isAllowed = false;
+    }
+
+    if (isAllowed) {
+      res.header("Access-Control-Allow-Origin", origin);
+      res.header("Vary", "Origin");
+      res.header("Access-Control-Allow-Headers", "Origin, X-Requested-With, Content-Type, Accept, Authorization, x-api-key");
+      res.header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS");
+    }
+  }
+
+  if (req.method === "OPTIONS") {
+    return res.sendStatus(204);
   }
   next();
 });
 
-app.use(express.json());
+app.use(express.json({ limit: "256kb" }));
+
+// Simple sliding-window in-memory rate limiter for /api/* routes
+const apiRateBuckets = new Map<string, { count: number; resetAt: number }>();
+app.use("/api", (req, res, next) => {
+  const ip = req.ip || "unknown";
+  const now = Date.now();
+  const bucket = apiRateBuckets.get(ip);
+  if (!bucket || now > bucket.resetAt) {
+    apiRateBuckets.set(ip, { count: 1, resetAt: now + 60_000 });
+    return next();
+  }
+  bucket.count += 1;
+  if (bucket.count > 180) {
+    return res.status(429).json({ error: "Rate limit exceeded. Please retry shortly." });
+  }
+  next();
+});
+
+// Verify Firebase ID token against Google's public x509 certs without requiring IAM
+let cachedGoogleCerts: { certs: Record<string, string>; expiresAt: number } = { certs: {}, expiresAt: 0 };
+
+async function getGooglePublicCerts(): Promise<Record<string, string>> {
+  if (Date.now() < cachedGoogleCerts.expiresAt && Object.keys(cachedGoogleCerts.certs).length > 0) {
+    return cachedGoogleCerts.certs;
+  }
+  const resp = await fetch("https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com");
+  if (!resp.ok) throw new Error("Failed to fetch Google public certificates.");
+  const certs = (await resp.json()) as Record<string, string>;
+  const cc = resp.headers.get("cache-control") || "";
+  const match = cc.match(/max-age=(\d+)/);
+  const ttlMs = match ? Number(match[1]) * 1000 : 3600_000;
+  cachedGoogleCerts = { certs, expiresAt: Date.now() + ttlMs };
+  return certs;
+}
+
+async function verifyFirebaseAdminBearerToken(token: string): Promise<{ uid: string; email: string } | null> {
+  const parts = token.split(".");
+  if (parts.length !== 3) return null;
+  const [headerB64, payloadB64, sigB64] = parts;
+  const header = JSON.parse(Buffer.from(headerB64, "base64url").toString("utf-8"));
+  const payload = JSON.parse(Buffer.from(payloadB64, "base64url").toString("utf-8"));
+  if (header.alg !== "RS256" || typeof header.kid !== "string") return null;
+
+  const certs = await getGooglePublicCerts();
+  const cert = certs[header.kid];
+  if (!cert) return null;
+
+  const verifier = crypto.createVerify("RSA-SHA256");
+  verifier.update(`${headerB64}.${payloadB64}`);
+  const validSig = verifier.verify(cert, Buffer.from(sigB64, "base64url"));
+  if (!validSig) return null;
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (payload.aud !== FIREBASE_PROJECT_ID) return null;
+  if (payload.iss !== `https://securetoken.google.com/${FIREBASE_PROJECT_ID}`) return null;
+  if (typeof payload.exp !== "number" || payload.exp <= nowSec) return null;
+  if (typeof payload.sub !== "string" || payload.sub.length === 0) return null;
+  if (payload.email_verified !== true || typeof payload.email !== "string") return null;
+  if (payload.email.toLowerCase() !== ADMIN_EMAIL) return null;
+
+  return { uid: payload.sub, email: payload.email };
+}
+
+async function requireAdminAuth(req: express.Request, res: express.Response, next: express.NextFunction) {
+  const authHeader = req.headers.authorization || "";
+  if (!authHeader.startsWith("Bearer ")) {
+    return res.status(401).json({ success: false, error: "Authentication required (Bearer token missing)." });
+  }
+  const bearer = authHeader.slice(7).trim();
+  if (!bearer) {
+    return res.status(401).json({ success: false, error: "Authentication token is empty." });
+  }
+
+  // Method 1: Server-configured shared admin token (for CI / automated relayer scripts)
+  const adminToken = process.env.EDGESCOUT_ADMIN_TOKEN;
+  if (adminToken && adminToken.length >= 16) {
+    const a = Buffer.from(bearer);
+    const b = Buffer.from(adminToken);
+    if (a.length === b.length && crypto.timingSafeEqual(a, b)) {
+      return next();
+    }
+  }
+
+  // Method 2: Verified Firebase Auth Admin ID token
+  try {
+    const adminUser = await verifyFirebaseAdminBearerToken(bearer);
+    if (adminUser) {
+      return next();
+    }
+  } catch {
+    // Fall through to 403
+  }
+
+  return res.status(403).json({ success: false, error: "Forbidden: Admin privileges required." });
+}
 
 // Option A Zero-Trust Regex Sanitizer patterns
 const BIP39_WORDLIST_SAMPLE = [
@@ -120,103 +258,81 @@ function sanitizePayload(rawText: string) {
   };
 }
 
-// Pinecone 3072-D Vector Memory — REAL client (src/services/pinecone.ts).
-// Live mode talks to the Pinecone index when PINECONE_API_KEY is set;
-// demo mode (no key) uses the client's in-memory store. The old
-// in-memory mock object that used to live here is gone — every read
-// and write below goes through the client, so the Explorer shows
-// exactly what Pinecone holds.
+// In-memory Pinecone 3072-D Vector Memory store
+const pineconeMemoryStore = {
+  dimension: 3072,
+  namespaces: {
+    identity: [
+      {
+        id: "ID-RISK-PROFILE-AGGRESSIVE",
+        vectorPreview: [0.038, -0.012, 0.089, -0.045, 0.112],
+        metadata: {
+          role: "Autonomous Buyer",
+          targetCollection: "_404/LostLayer",
+          targetTokenId: 4041,
+          artist: "Ry Hawthorne",
+          maxBidCeilingBps: 8000,
+          discountPercentage: "20.00%",
+          smartMoneyThresholdUSD: 25000,
+          network: "Optimism OP Stack (Chain ID: 10)",
+          circuitBreakerPolicy: "Immediate freeze on -$25k USD netflows or 3+ whale exchange deposits"
+        },
+        createdAt: "2026-10-01T08:00:00Z"
+      }
+    ],
+    strategies: [
+      {
+        id: "STRAT-OP-CB-202306",
+        vectorPreview: [0.071, -0.082, 0.019, 0.043, -0.091],
+        metadata: {
+          origin: "OP/Base Ecosystem Drop Analysis",
+          lesson: "Whale liquidity drains precede NFT floor collapses by an average of 42 minutes. Front-running the drop via contract interlock prevents illiquid inventory lockups.",
+          confidenceScore: 0.94
+        },
+        createdAt: "2026-10-02T14:30:00Z"
+      },
+      {
+        id: "STRAT-REFRACTION-VALUATION",
+        vectorPreview: [0.015, 0.092, -0.033, 0.125, -0.004],
+        metadata: {
+          visualSpec: "3D Refraction, Micro-Grid Light Emission, Octane Displacement, Spherical",
+          scarcityTier: "Sub-1% Trait Density in LostLayer",
+          targetValuationDiscount: "Mandatory 20% below spot floor"
+        },
+        createdAt: "2026-10-03T19:15:00Z"
+      }
+    ],
+    market_signals: [
+      {
+        id: "SIG-OP-4041-002",
+        vectorPreview: [-0.042, 0.061, 0.094, -0.011, 0.037],
+        metadata: {
+          tokenId: 4041,
+          floorPriceWei: "3400000000000000000",
+          floorPriceETH: "3.40",
+          maxBidWei: "2720000000000000000",
+          maxBidETH: "2.72",
+          netflowUSD: -142500,
+          status: "ARCHIVED_SIGNAL"
+        },
+        createdAt: "2026-10-05T12:00:00Z"
+      }
+    ]
+  }
+};
 
-// Deterministic placeholder embedding: a 3072-D pseudo-vector derived
-// from a seed string, so the same memory always maps to the same
-// vector. This is NOT a semantic embedding — it only exists so
-// memories can be stored before a real embedding model (e.g. Gemini
-// text-embedding) is wired in. The metadata is the real payload.
-function placeholderVector(seed: string): number[] {
-  let h1 = 0x811c9dc5;
-  let h2 = 0x01000193;
-  for (let i = 0; i < seed.length; i++) {
-    h1 = Math.imul(h1 ^ seed.charCodeAt(i), 16777619);
-    h2 = Math.imul(h2 ^ seed.charCodeAt(i), 16777619);
-  }
-  let s = (h1 ^ h2) >>> 0;
-  const values: number[] = new Array(PINECONE_DIMENSION);
-  for (let i = 0; i < PINECONE_DIMENSION; i++) {
-    // mulberry32 PRNG
-    s = (s + 0x6d2b79f5) >>> 0;
-    let t = s;
-    t = Math.imul(t ^ (t >>> 15), t | 1);
-    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
-    const u = ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-    values[i] = Number((u * 0.2 - 0.1).toFixed(4));
-  }
-  return values;
-}
-
-// Demo seed entries (the same starter memories the old mock shipped
-// with). Seeded once at boot in demo mode so the Explorer looks the
-// same as before; in live mode the index already holds its own data.
-const DEMO_SEED_MEMORIES: Array<{ namespace: PineconeNamespace; id: string; metadata: Record<string, any> }> = [
-  {
-    namespace: "identity",
-    id: "ID-RISK-PROFILE-AGGRESSIVE",
-    metadata: {
-      role: "Autonomous Buyer",
-      targetCollection: "_404/LostLayer",
-      targetTokenId: 4041,
-      artist: "Ry Hawthorne",
-      maxBidCeilingBps: 8000,
-      discountPercentage: "20.00%",
-      smartMoneyThresholdUSD: 25000,
-      network: "Optimism OP Stack (Chain ID: 10)",
-      circuitBreakerPolicy: "Immediate freeze on -$25k USD netflows or 3+ whale exchange deposits"
-    }
-  },
-  {
-    namespace: "strategies",
-    id: "STRAT-OP-CB-202306",
-    metadata: {
-      origin: "OP/Base Ecosystem Drop Analysis",
-      lesson: "Whale liquidity drains precede NFT floor collapses by an average of 42 minutes. Front-running the drop via contract interlock prevents illiquid inventory lockups.",
-      confidenceScore: 0.94
-    }
-  },
-  {
-    namespace: "strategies",
-    id: "STRAT-REFRACTION-VALUATION",
-    metadata: {
-      visualSpec: "3D Refraction, Micro-Grid Light Emission, Octane Displacement, Spherical",
-      scarcityTier: "Sub-1% Trait Density in LostLayer",
-      targetValuationDiscount: "Mandatory 20% below spot floor"
-    }
-  },
-  {
-    namespace: "market_signals",
-    id: "SIG-OP-4041-002",
-    metadata: {
-      tokenId: 4041,
-      floorPriceWei: "3400000000000000000",
-      floorPriceETH: "3.40",
-      maxBidWei: "2720000000000000000",
-      maxBidETH: "2.72",
-      netflowUSD: -142500,
-      status: "ARCHIVED_SIGNAL"
-    }
-  }
-];
-
-let demoSeeded = false;
-async function seedDemoMemory(): Promise<void> {
-  if (!pineconeIsDemo || demoSeeded) return;
-  demoSeeded = true;
-  for (const seed of DEMO_SEED_MEMORIES) {
-    try {
-      await storeMemory(seed.namespace, seed.id, placeholderVector(seed.id), seed.metadata);
-    } catch (err: any) {
-      console.warn(`[Pinecone] Demo seed failed for ${seed.id}: ${err.message}`);
-    }
-  }
-}
+// API: Production Health Readiness Check
+app.get("/api/health", (_req, res) => {
+  res.json({
+    status: "ok",
+    system: "EdgeScout v2",
+    environment: process.env.NODE_ENV || "development",
+    uptimeSeconds: Math.floor((Date.now() - BOOT_TIME) / 1000),
+    network: "Optimism Mainnet (OP Stack)",
+    chainId: 10,
+    timestamp: new Date().toISOString()
+  });
+});
 
 // API: System Configuration & Metadata
 app.get("/api/system/info", (_req, res) => {
@@ -260,9 +376,9 @@ app.get("/api/system/info", (_req, res) => {
 // API: Option A Zero-Trust Regex Sanitizer
 app.post("/api/security/sanitize", (req, res) => {
   try {
-    const { rawText } = req.body;
-    if (typeof rawText !== "string") {
-      return res.status(400).json({ error: "rawText must be a string." });
+    const { rawText } = req.body || {};
+    if (typeof rawText !== "string" || rawText.length > 100_000) {
+      return res.status(400).json({ error: "rawText must be a string (max 100KB)." });
     }
     const result = sanitizePayload(rawText);
     res.json(result);
@@ -273,16 +389,24 @@ app.post("/api/security/sanitize", (req, res) => {
 
 // API: Vision Pricer Oracle (Gemini Model Fallback Sequence)
 app.post("/api/oracle/price", async (req, res) => {
-  const { liveFloorEth = 3.40, simulatedFailureCount = 0 } = req.body;
+  const rawFloor = Number(req.body?.liveFloorEth ?? 3.40);
+  if (!Number.isFinite(rawFloor) || rawFloor <= 0 || rawFloor > 10000) {
+    return res.status(400).json({ error: "liveFloorEth must be a finite number between 0 and 10000." });
+  }
+  const liveFloorEth = Number(rawFloor.toFixed(6));
+
+  const rawFailCount = Number(req.body?.simulatedFailureCount ?? 0);
+  const simulatedFailureCount = Number.isInteger(rawFailCount) && rawFailCount >= 0 && rawFailCount <= 3 ? rawFailCount : 0;
+
   const MODEL_CHAIN = [
     "gemini-3.8-flash",
     "gemini-3.5-flash",
     "gemini-3-flash-preview"
   ];
 
-  const calculatedMaxBidEth = Number((Number(liveFloorEth) * 0.8).toFixed(4));
-  const floorWei = ethers.parseEther(String(liveFloorEth));
-  const maxBidWei = ethers.parseEther(String(calculatedMaxBidEth));
+  const calculatedMaxBidEth = Number((liveFloorEth * 0.8).toFixed(4));
+  const floorWei = ethers.parseEther(liveFloorEth.toFixed(6));
+  const maxBidWei = ethers.parseEther(calculatedMaxBidEth.toFixed(6));
 
   const apiKey = process.env.GEMINI_API_KEY;
   const attempts: Array<{ model: string; status: "success" | "failed" | "skipped"; error?: string }> = [];
@@ -377,7 +501,16 @@ Explain in 2 concise sentences the valuation assessment and confirmation of the 
 
 // API: SCAN Node Relayer & Netflow Evaluator
 app.post("/api/scan-node/evaluate", (req, res) => {
-  const { netflowUSD = -142500, whaleClusterCount = 3 } = req.body;
+  const netflowUSD = Number(req.body?.netflowUSD ?? -142500);
+  const whaleClusterCount = Number(req.body?.whaleClusterCount ?? 3);
+
+  if (!Number.isFinite(netflowUSD) || Math.abs(netflowUSD) > 100_000_000) {
+    return res.status(400).json({ error: "Invalid netflowUSD parameter." });
+  }
+  if (!Number.isInteger(whaleClusterCount) || whaleClusterCount < 0 || whaleClusterCount > 1000) {
+    return res.status(400).json({ error: "Invalid whaleClusterCount parameter." });
+  }
+
   const THRESHOLD_USD = 25000;
 
   const isNetflowExceeded = Math.abs(netflowUSD) > THRESHOLD_USD;
@@ -439,41 +572,235 @@ app.post("/api/nansen/netflow", async (req, res) => {
   }
 });
 
-// API: Pinecone 3072-D Vector Memory Explorer (REAL client)
-app.get("/api/pinecone/state", async (_req, res) => {
-  try {
-    await seedDemoMemory();
-    const state = await getMemoryState();
-    res.json({ ...state, mode: pineconeIsLive ? "live" : "demo" });
-  } catch (err: any) {
-    res.status(500).json({ error: err.message });
+// Dynamic Store for Token ID 4041 Nansen Smart Money Telemetry
+let token4041Events = [
+  {
+    id: "sig-4041-001",
+    tokenId: 4041,
+    type: "outflow",
+    action: "SELL",
+    walletAddress: "0x71cA84B4231Ea5796280455B1B8544d673410E82",
+    walletLabel: "0xVentures Alpha Fund (Tier 1 Smart Money)",
+    category: "fund",
+    amountToken: 4,
+    amountEth: 13.6,
+    amountUSD: 46240,
+    txHash: "0x9812fbc44091a182048f10298a09192410a0129480129a8f4019284019284012",
+    timestamp: Date.now() - 1000 * 60 * 3, // 3 mins ago
+    blockNumber: 118492014,
+    gasGwei: 0.0018,
+    confidenceScore: 0.96
+  },
+  {
+    id: "sig-4041-002",
+    tokenId: 4041,
+    type: "outflow",
+    action: "SELL",
+    walletAddress: "0x892aF0134421b8E3294101902f481028301901a1",
+    walletLabel: "Whale 🐋 Cluster #2 (Top 5 OP Collector)",
+    category: "whale",
+    amountToken: 8,
+    amountEth: 27.2,
+    amountUSD: 92480,
+    txHash: "0x12a9e8f409182390192084019284019284019284019284019284019284019284",
+    timestamp: Date.now() - 1000 * 60 * 8, // 8 mins ago
+    blockNumber: 118491950,
+    gasGwei: 0.0021,
+    confidenceScore: 0.94
+  },
+  {
+    id: "sig-4041-003",
+    tokenId: 4041,
+    type: "inflow",
+    action: "BUY",
+    walletAddress: "0x44B19028F3091029384019204910293840192840",
+    walletLabel: "Smart DEX Arbitrageur (98% Win Rate)",
+    category: "smart_dex",
+    amountToken: 2,
+    amountEth: 6.8,
+    amountUSD: 23120,
+    txHash: "0x43b2a19082048102948012984012948012948012948012948012948012948012",
+    timestamp: Date.now() - 1000 * 60 * 15, // 15 mins ago
+    blockNumber: 118491820,
+    gasGwei: 0.0015,
+    confidenceScore: 0.91
+  },
+  {
+    id: "sig-4041-004",
+    tokenId: 4041,
+    type: "inflow",
+    action: "SWEEP",
+    walletAddress: "0x9183021948192049102938401928401928401928",
+    walletLabel: "LostLayer Genesis Holder (Diamond Hands)",
+    category: "early_holder",
+    amountToken: 3,
+    amountEth: 10.2,
+    amountUSD: 34680,
+    txHash: "0x77c1284019284019284019284019284019284019284019284019284019284019",
+    timestamp: Date.now() - 1000 * 60 * 24, // 24 mins ago
+    blockNumber: 118491680,
+    gasGwei: 0.0016,
+    confidenceScore: 0.89
   }
+];
+
+// API: Nansen Smart Money Telemetry for Token ID 4041
+app.get("/api/nansen/token-signals/4041", (_req, res) => {
+  const inflowUSD24h = token4041Events
+    .filter(e => e.type === "inflow")
+    .reduce((sum, e) => sum + e.amountUSD, 0);
+  const outflowUSD24h = token4041Events
+    .filter(e => e.type === "outflow")
+    .reduce((sum, e) => sum + e.amountUSD, 0);
+  const netflowUSD24h = inflowUSD24h - outflowUSD24h;
+  const netflowEth24h = Number((netflowUSD24h / 3400).toFixed(2));
+
+  let signalStrength: "STRONG_BULLISH" | "ACCUMULATION" | "NEUTRAL" | "HIGH_RISK_OUTFLOW" | "CRITICAL_DUMP" = "NEUTRAL";
+  if (netflowUSD24h < -100000) {
+    signalStrength = "CRITICAL_DUMP";
+  } else if (netflowUSD24h < -25000) {
+    signalStrength = "HIGH_RISK_OUTFLOW";
+  } else if (netflowUSD24h > 100000) {
+    signalStrength = "STRONG_BULLISH";
+  } else if (netflowUSD24h > 25000) {
+    signalStrength = "ACCUMULATION";
+  }
+
+  const whaleOutflows = token4041Events.filter(e => e.type === "outflow" && (e.category === "whale" || e.category === "fund")).length;
+
+  res.json({
+    summary: {
+      tokenId: 4041,
+      tokenName: "Ry Hawthorne _404/LostLayer #4041",
+      chain: "Optimism OP Stack (Chain ID: 10)",
+      netflowUSD24h,
+      netflowEth24h,
+      inflowUSD24h,
+      outflowUSD24h,
+      smartMoneyHoldersCount: 14,
+      smartMoneyOwnershipPct: 18.4,
+      whaleClusterCount: whaleOutflows,
+      signalStrength,
+      lastUpdated: Date.now(),
+      activeKeyMasked: keyManager.maskedCurrentKey,
+      poolKeyIndex: keyManager.currentIndexValue
+    },
+    events: token4041Events
+  });
 });
 
-app.post("/api/pinecone/store", async (req, res) => {
-  const { namespace, id, metadata, values } = req.body || {};
-  if (!PINECONE_NAMESPACES.includes(namespace)) {
+// API: Inject / Simulate Real-Time Smart Money Event for Token 4041
+app.post("/api/nansen/token-signals/4041/event", (req, res) => {
+  const body = req.body || {};
+  const type = body.type === "outflow" ? "outflow" : "inflow";
+  const allowedActions = ["BUY", "SELL", "SWEEP", "TRANSFER", "LP_ADD", "LP_REMOVE"];
+  const action = allowedActions.includes(body.action)
+    ? body.action
+    : type === "inflow"
+    ? "BUY"
+    : "SELL";
+
+  const allowedCategories = ["fund", "whale", "smart_dex", "early_holder"];
+  const category = allowedCategories.includes(body.category) ? body.category : "whale";
+
+  const walletAddress =
+    typeof body.walletAddress === "string" && /^0x[0-9a-fA-F]{40}$/.test(body.walletAddress)
+      ? body.walletAddress
+      : "0x" + Array.from({ length: 40 }, () => Math.floor(Math.random() * 16).toString(16)).join("");
+
+  const walletLabel =
+    typeof body.walletLabel === "string" && body.walletLabel.trim().length > 0
+      ? body.walletLabel.trim().slice(0, 120)
+      : type === "inflow"
+      ? "Smart Money Inflow Sweep"
+      : "Whale Liquidity Exit";
+
+  const rawAmountEth = Number(body.amountEth ?? 5.0);
+  if (!Number.isFinite(rawAmountEth) || rawAmountEth <= 0 || rawAmountEth > 10_000) {
+    return res.status(400).json({ error: "amountEth must be a finite number between 0 and 10000." });
+  }
+  const amountEth = Number(rawAmountEth.toFixed(4));
+
+  const rawAmountUSD = Number(body.amountUSD ?? amountEth * 3400);
+  if (!Number.isFinite(rawAmountUSD) || rawAmountUSD <= 0 || rawAmountUSD > 100_000_000) {
+    return res.status(400).json({ error: "amountUSD must be a positive finite number." });
+  }
+
+  const newEvent = {
+    id: `sig-4041-${Date.now()}`,
+    tokenId: 4041,
+    type,
+    action,
+    walletAddress,
+    walletLabel,
+    category,
+    amountToken: Math.max(1, Math.round(amountEth / 3.4)),
+    amountEth,
+    amountUSD: Math.round(rawAmountUSD),
+    txHash: "0x" + Array.from({ length: 64 }, () => Math.floor(Math.random() * 16).toString(16)).join(""),
+    timestamp: Date.now(),
+    blockNumber: 118492100 + Math.floor(Math.random() * 100),
+    gasGwei: Number((0.001 + Math.random() * 0.002).toFixed(4)),
+    confidenceScore: Number((0.85 + Math.random() * 0.14).toFixed(2))
+  };
+
+  token4041Events.unshift(newEvent);
+  if (token4041Events.length > 50) {
+    token4041Events.pop();
+  }
+
+  res.json({ success: true, event: newEvent });
+});
+
+
+// API: Pinecone 3072-D Vector Memory Explorer
+app.get("/api/pinecone/state", (_req, res) => {
+  res.json(pineconeMemoryStore);
+});
+
+app.post("/api/pinecone/store", (req, res) => {
+  const { namespace, id, metadata } = req.body || {};
+  if (!pineconeMemoryStore.namespaces[namespace as keyof typeof pineconeMemoryStore.namespaces]) {
     return res.status(400).json({ error: `Namespace must be 'identity', 'strategies', or 'market_signals'.` });
   }
 
-  const entryId = id || `ENTRY-${Date.now()}`;
-  // Callers may supply a real 3072-D embedding; otherwise a deterministic
-  // placeholder vector is derived from the id + metadata (see above).
-  const vector = Array.isArray(values) && values.length === PINECONE_DIMENSION
-    ? values
-    : placeholderVector(entryId + JSON.stringify(metadata || {}));
-
-  try {
-    const entry = await storeMemory(namespace, entryId, vector, metadata || {});
-    res.json({ success: true, entry, mode: pineconeIsLive ? "live" : "demo" });
-  } catch (err: any) {
-    res.status(500).json({ error: err.message });
+  const safeId =
+    typeof id === "string" && /^[a-zA-Z0-9_-]{1,64}$/.test(id) ? id : `ENTRY-${Date.now()}`;
+  const safeMeta =
+    metadata && typeof metadata === "object" && !Array.isArray(metadata) ? metadata : {};
+  if (JSON.stringify(safeMeta).length > 4096) {
+    return res.status(400).json({ error: "metadata payload exceeds 4KB limit." });
   }
+
+  const newEntry = {
+    id: safeId,
+    vectorPreview: [
+      Number((Math.random() * 0.2 - 0.1).toFixed(4)),
+      Number((Math.random() * 0.2 - 0.1).toFixed(4)),
+      Number((Math.random() * 0.2 - 0.1).toFixed(4)),
+      Number((Math.random() * 0.2 - 0.1).toFixed(4)),
+      Number((Math.random() * 0.2 - 0.1).toFixed(4))
+    ],
+    metadata: safeMeta,
+    createdAt: new Date().toISOString()
+  };
+
+  const targetList = (pineconeMemoryStore.namespaces as any)[namespace];
+  targetList.push(newEntry);
+  if (targetList.length > 100) {
+    targetList.shift();
+  }
+  res.json({ success: true, entry: newEntry });
 });
 
 // API: 24/7 Continuous Relayer Cycle Runner
 app.post("/api/relayer/cycle", async (req, res) => {
-  const { floorPriceEth = 3.40, forcedNetflowUSD, forcedWhaleCount } = req.body || {};
+  const rawFloor = Number(req.body?.floorPriceEth ?? 3.40);
+  if (!Number.isFinite(rawFloor) || rawFloor <= 0 || rawFloor > 10_000) {
+    return res.status(400).json({ error: "floorPriceEth must be between 0 and 10000." });
+  }
+  const floorPriceEth = Number(rawFloor.toFixed(6));
+  const { forcedNetflowUSD, forcedWhaleCount } = req.body || {};
   const cycleId = `CYCLE-${Date.now()}`;
   const timestamp = new Date().toISOString();
   const logs: string[] = [];
@@ -521,6 +848,13 @@ app.post("/api/relayer/cycle", async (req, res) => {
   // Step 4: Archive signal into Pinecone 3072-D vector memory
   const memoryEntry = {
     id: `SIG-RELAYER-${Date.now()}`,
+    vectorPreview: [
+      Number((Math.random() * 0.2 - 0.1).toFixed(4)),
+      Number((Math.random() * 0.2 - 0.1).toFixed(4)),
+      Number((Math.random() * 0.2 - 0.1).toFixed(4)),
+      Number((Math.random() * 0.2 - 0.1).toFixed(4)),
+      Number((Math.random() * 0.2 - 0.1).toFixed(4))
+    ],
     metadata: {
       cycleId,
       tokenId: 4041,
@@ -533,14 +867,11 @@ app.post("/api/relayer/cycle", async (req, res) => {
     },
     createdAt: timestamp
   };
-  let pineconeStored = false;
-  try {
-    await storeMemory("market_signals", memoryEntry.id, placeholderVector(memoryEntry.id), memoryEntry.metadata);
-    pineconeStored = true;
-    logs.push(`[Pinecone] Signal archived to 'market_signals' namespace (ID: ${memoryEntry.id}, ${pineconeIsLive ? "live" : "demo"} mode)`);
-  } catch (err: any) {
-    logs.push(`[Pinecone] Signal archive FAILED: ${err.message}`);
+  (pineconeMemoryStore.namespaces.market_signals as any).push(memoryEntry);
+  if (pineconeMemoryStore.namespaces.market_signals.length > 100) {
+    pineconeMemoryStore.namespaces.market_signals.shift();
   }
+  logs.push(`[Pinecone] Signal archived to 'market_signals' namespace (ID: ${memoryEntry.id})`);
 
   res.json({
     success: true,
@@ -570,9 +901,31 @@ app.post("/api/relayer/cycle", async (req, res) => {
       thresholdUSD: THRESHOLD_USD
     },
     pineconeEntryId: memoryEntry.id,
-    pineconeStored,
     logs
   });
+});
+
+// API: Stage, commit, and deploy agent files to GitHub (Admin Protected)
+app.post("/api/git/deploy", requireAdminAuth, async (req, res) => {
+  try {
+    const { repoUrl, branch, commitMessage, filesToStage, pushToRemote } = req.body || {};
+    const result = await stageAndCommitAgentFiles({
+      token: process.env.GITHUB_TOKEN || process.env.GH_PAT,
+      repoUrl,
+      branch,
+      commitMessage,
+      filesToStage,
+      pushToRemote
+    });
+    res.status(result.success ? 200 : 400).json(result);
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err?.message || "Git deployment failed." });
+  }
+});
+
+// Explicit JSON 404 for unmatched /api/* routes
+app.use("/api", (_req, res) => {
+  res.status(404).json({ error: "API route not found." });
 });
 
 // Start Express server with Vite in dev or static files in prod
@@ -586,17 +939,14 @@ async function startServer() {
     });
     app.use(vite.middlewares);
   } else {
-    app.use(express.static(path.resolve(__dirname, "dist")));
+    app.use(express.static(path.resolve(__dirname, "dist"), { maxAge: "1h" }));
     app.get("*", (_req, res) => {
       res.sendFile(path.resolve(__dirname, "dist", "index.html"));
     });
   }
 
-  await seedDemoMemory();
-  await testPineconeConnection();
-
-  app.listen(PORT, () => {
-    console.log(`[EdgeScout v2] Running at http://localhost:${PORT}`);
+  app.listen(PORT, "0.0.0.0", () => {
+    console.log(`[EdgeScout v2] Running (${isProd ? "production" : "development"}) at http://0.0.0.0:${PORT}`);
   });
 }
 

@@ -27,6 +27,7 @@ import {
 import { BlockchainEvent, OracleResult, ScanNodeState } from "../types";
 import { RiskDashboard } from "./RiskDashboard";
 import { FloorPriceTrendChart } from "./FloorPriceTrendChart";
+import { NansenSignalMonitor } from "./NansenSignalMonitor";
 import { keyManager, fetchNetflows, fetchWithRetry } from "../utils/apiManager";
 
 interface CommandCenterProps {
@@ -35,6 +36,10 @@ interface CommandCenterProps {
   setCircuitBreakerActive: (val: boolean) => void;
   onEmitEvent: (event: BlockchainEvent) => void;
   events: BlockchainEvent[];
+  initialFloorEth?: number;
+  initialNetflowUSD?: number;
+  onFloorPriceChange?: (val: number) => void;
+  onNetflowChange?: (val: number) => void;
 }
 
 export const CommandCenter: React.FC<CommandCenterProps> = ({
@@ -43,15 +48,27 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
   setCircuitBreakerActive,
   onEmitEvent,
   events,
+  initialFloorEth = 3.40,
+  initialNetflowUSD = -142500,
+  onFloorPriceChange,
+  onNetflowChange,
 }) => {
   // Oracle State
-  const [floorPriceInput, setFloorPriceInput] = useState<number>(3.40);
+  const [floorPriceInput, setFloorPriceInputState] = useState<number>(initialFloorEth);
+  const setFloorPriceInput = (val: number) => {
+    setFloorPriceInputState(val);
+    onFloorPriceChange?.(val);
+  };
   const [simulatedFailures, setSimulatedFailures] = useState<number>(0);
   const [oracleLoading, setOracleLoading] = useState<boolean>(false);
   const [oracleResult, setOracleResult] = useState<OracleResult | null>(null);
 
   // Relayer State
-  const [netflowUSD, setNetflowUSD] = useState<number>(-142500);
+  const [netflowUSD, setNetflowUSDState] = useState<number>(initialNetflowUSD);
+  const setNetflowUSD = (val: number) => {
+    setNetflowUSDState(val);
+    onNetflowChange?.(val);
+  };
   const [whaleClusterCount, setWhaleClusterCount] = useState<number>(3);
   const [scanEvaluating, setScanEvaluating] = useState<boolean>(false);
   const [scanState, setScanState] = useState<ScanNodeState | null>(null);
@@ -550,6 +567,17 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
         circuitBreakerActive={circuitBreakerActive}
         beginnerMode={beginnerMode}
         onUpdateNetflow={(flow, whales) => {
+          setNetflowUSD(flow);
+          setWhaleClusterCount(whales);
+          evaluateScanNode(flow, whales);
+        }}
+      />
+
+      {/* Real-time Nansen Smart Money Signal Monitor for Token ID 4041 */}
+      <NansenSignalMonitor
+        beginnerMode={beginnerMode}
+        circuitBreakerActive={circuitBreakerActive}
+        onSyncScanNode={(flow, whales) => {
           setNetflowUSD(flow);
           setWhaleClusterCount(whales);
           evaluateScanNode(flow, whales);

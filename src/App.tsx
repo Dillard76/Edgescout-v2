@@ -13,12 +13,29 @@ import { BeginnerGuide } from "./components/BeginnerGuide";
 import { CodeExplorer } from "./components/CodeExplorer";
 import { WorkspaceHub } from "./components/WorkspaceHub";
 import { BlockchainEvent } from "./types";
-import { Shield, Users, Radio, Terminal, ExternalLink } from "lucide-react";
+import { auth, saveAuditLogToFirestore, AuditEventType } from "./services/firebase";
 
 export default function App() {
   const [circuitBreakerActive, setCircuitBreakerActive] = useState<boolean>(false);
-  const [beginnerMode, setBeginnerMode] = useState<boolean>(true); // Default to ON for our beginner user!
+  const [floorPriceEth, setFloorPriceEth] = useState<number>(3.40);
+  const [netflowUSD, setNetflowUSD] = useState<number>(-142500);
+  const [beginnerMode, setBeginnerModeState] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem("edgescout_beginner_mode") === "true";
+    } catch {
+      return false;
+    }
+  });
   const [activeTab, setActiveTab] = useState<string>("command");
+
+  const setBeginnerMode = (val: boolean) => {
+    setBeginnerModeState(val);
+    try {
+      localStorage.setItem("edgescout_beginner_mode", String(val));
+    } catch {
+      // Ignore storage quota errors
+    }
+  };
 
   // Initial event log
   const [events, setEvents] = useState<BlockchainEvent[]>([
@@ -48,7 +65,29 @@ export default function App() {
   ]);
 
   const handleEmitEvent = (event: BlockchainEvent) => {
-    setEvents((prev) => [event, ...prev]);
+    setEvents((prev) => [event, ...prev].slice(0, 100));
+
+    // Persist key operational events to Firestore when authenticated
+    if (auth.currentUser?.emailVerified) {
+      const eventMap: Record<BlockchainEvent["eventName"], AuditEventType> = {
+        CircuitBreakerTripped: "CircuitBreakerTripped",
+        AcquisitionExecuted: "AcquisitionExecuted",
+        MarketSignalArchived: "OracleSync",
+        SecuritySanitizationVerified: "SecurityRedaction",
+        RelayerCycleExecuted: "RelayerCycleExecuted",
+      };
+      const auditType = eventMap[event.eventName];
+      if (auditType && event.eventName !== "SecuritySanitizationVerified") {
+        void saveAuditLogToFirestore({
+          logId: event.id,
+          eventType: auditType,
+          summary: `${event.eventName}: ${event.data?.reason || event.data?.purchasePriceEth || `Token #${event.data?.tokenId || 4041}`}`,
+          details: JSON.stringify(event.data).slice(0, 4096),
+        }).catch(() => {
+          // Do not block real-time telemetry stream if Firestore quota/network fails
+        });
+      }
+    }
   };
 
   return (
@@ -71,6 +110,19 @@ export default function App() {
             setCircuitBreakerActive={setCircuitBreakerActive}
             onEmitEvent={handleEmitEvent}
             events={events}
+            initialFloorEth={floorPriceEth}
+            initialNetflowUSD={netflowUSD}
+            onFloorPriceChange={setFloorPriceEth}
+            onNetflowChange={setNetflowUSD}
+          />
+        )}
+
+        {activeTab === "workspace" && (
+          <WorkspaceHub
+            beginnerMode={beginnerMode}
+            currentFloorEth={floorPriceEth}
+            circuitBreakerActive={circuitBreakerActive}
+            netflowUSD={netflowUSD}
           />
         )}
 
@@ -129,9 +181,8 @@ export default function App() {
             </div>
           </div>
 
-          {/* On-Call Support Rota from OPERATIONAL_CHEATSHEET.txt */}
           <div className="pt-4 border-t border-slate-800/60 flex flex-col sm:flex-row sm:items-center justify-between text-[11px] text-slate-500 gap-2">
-            <div className="flex items-center space-x-4">
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
               <span className="font-semibold text-slate-400">Support Rota:</span>
               <span>Primary: Alex Chen (24/7)</span>
               <span>Secondary: Elena Rostova</span>
@@ -139,7 +190,7 @@ export default function App() {
               <span>Security: Sarah Jenkins</span>
             </div>
             <div>
-              <span>Escalation Backup: Ry Hawthorne (Artist & Oversight)</span>
+              <span>Escalation Backup: Ry Hawthorne (Artist &amp; Oversight)</span>
             </div>
           </div>
         </div>

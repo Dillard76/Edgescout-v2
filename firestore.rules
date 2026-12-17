@@ -11,8 +11,19 @@ service cloud.firestore {
       return request.auth != null;
     }
 
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
     function isOwner(userId) {
       return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isAdmin() {
+      return isVerifiedUser() && (
+        request.auth.token.email == 'bryandillard76@gmail.com' ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
     }
 
     function isValidId(id) {
@@ -27,23 +38,41 @@ service cloud.firestore {
       return resource.data;
     }
 
+    // Explicit Admin Directory (read-only from client SDK)
+    match /admins/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list, write: if false;
+    }
+
     // UserProfile Validation
     function isValidUserProfile(data) {
       return data.keys().hasAll(['userId', 'email', 'role', 'createdAt']) &&
         data.keys().hasOnly(['userId', 'email', 'displayName', 'role', 'notificationsEnabled', 'createdAt', 'updatedAt']) &&
-        data.userId is string && data.userId == request.auth.uid &&
-        data.email is string && data.email.size() <= 256 &&
+        data.userId is string && data.userId.size() > 0 && data.userId.size() <= 128 && data.userId.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.userId == request.auth.uid &&
+        data.email is string && data.email.size() > 0 && data.email.size() <= 256 &&
+        data.email == request.auth.token.email &&
         data.role in ['user', 'admin'] &&
-        data.createdAt is string && data.createdAt.size() <= 64;
+        data.createdAt is string && data.createdAt.size() > 0 && data.createdAt.size() <= 64 &&
+        (!('displayName' in data) || (data.displayName is string && data.displayName.size() <= 100)) &&
+        (!('notificationsEnabled' in data) || data.notificationsEnabled is bool) &&
+        (!('updatedAt' in data) || (data.updatedAt is string && data.updatedAt.size() <= 64));
     }
 
     match /users/{userId} {
-      allow get: if isOwner(userId);
-      allow list: if isSignedIn() && resource.data.userId == request.auth.uid;
-      allow create: if isOwner(userId) && isValidId(userId) && isValidUserProfile(incoming());
-      allow update: if isOwner(userId) && isValidId(userId) && isValidUserProfile(incoming()) &&
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isSignedIn() && (resource.data.userId == request.auth.uid || isAdmin());
+      allow create: if isValidId(userId) && isVerifiedUser() && isOwner(userId) &&
+        isValidUserProfile(incoming()) && (incoming().role == 'user' || isAdmin());
+      allow update: if isValidId(userId) && isVerifiedUser() && (isOwner(userId) || isAdmin()) &&
+        isValidUserProfile(incoming()) &&
         incoming().userId == existing().userId &&
-        incoming().createdAt == existing().createdAt;
+        incoming().email == existing().email &&
+        incoming().createdAt == existing().createdAt &&
+        (
+          (incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'notificationsEnabled', 'updatedAt']) && incoming().role == existing().role) ||
+          isAdmin()
+        );
       allow delete: if false;
     }
 
@@ -51,40 +80,53 @@ service cloud.firestore {
     function isValidTarget(data) {
       return data.keys().hasAll(['targetId', 'userId', 'collection', 'tokenId', 'status', 'createdAt']) &&
         data.keys().hasOnly(['targetId', 'userId', 'collection', 'tokenId', 'artist', 'floorPriceEth', 'maxBidEth', 'discountBps', 'status', 'createdAt', 'updatedAt']) &&
-        data.targetId is string && data.targetId.size() <= 64 &&
-        data.userId is string && data.userId == request.auth.uid &&
-        data.collection is string && data.collection.size() <= 128 &&
-        data.tokenId is string && data.tokenId.size() <= 32 &&
+        data.targetId is string && data.targetId.size() > 0 && data.targetId.size() <= 64 && data.targetId.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.userId is string && data.userId.size() > 0 && data.userId.size() <= 128 && data.userId.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.userId == request.auth.uid &&
+        data.collection is string && data.collection.size() > 0 && data.collection.size() <= 128 &&
+        data.tokenId is string && data.tokenId.size() > 0 && data.tokenId.size() <= 32 && data.tokenId.matches('^[a-zA-Z0-9_\\-]+$') &&
         data.status in ['MONITORING', 'ACQUIRED', 'FROZEN'] &&
-        data.createdAt is string && data.createdAt.size() <= 64;
+        data.createdAt is string && data.createdAt.size() > 0 && data.createdAt.size() <= 64 &&
+        (!('artist' in data) || (data.artist is string && data.artist.size() <= 128)) &&
+        (!('floorPriceEth' in data) || (data.floorPriceEth is string && data.floorPriceEth.size() <= 32)) &&
+        (!('maxBidEth' in data) || (data.maxBidEth is string && data.maxBidEth.size() <= 32)) &&
+        (!('discountBps' in data) || (data.discountBps is string && data.discountBps.size() <= 16)) &&
+        (!('updatedAt' in data) || (data.updatedAt is string && data.updatedAt.size() <= 64));
     }
 
     match /targets/{targetId} {
-      allow get: if isSignedIn() && resource.data.userId == request.auth.uid;
-      allow list: if isSignedIn() && resource.data.userId == request.auth.uid;
-      allow create: if isSignedIn() && isValidId(targetId) && isValidTarget(incoming());
-      allow update: if isSignedIn() && isValidId(targetId) && isValidTarget(incoming()) &&
+      allow get: if isValidId(targetId) && isSignedIn() && (resource.data.userId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (resource.data.userId == request.auth.uid || isAdmin());
+      allow create: if isValidId(targetId) && isVerifiedUser() && isValidTarget(incoming());
+      allow update: if isValidId(targetId) && isVerifiedUser() && (existing().userId == request.auth.uid || isAdmin()) &&
+        isValidTarget(incoming()) &&
         incoming().userId == existing().userId &&
         incoming().targetId == existing().targetId &&
-        incoming().createdAt == existing().createdAt;
-      allow delete: if isSignedIn() && existing().userId == request.auth.uid;
+        incoming().createdAt == existing().createdAt &&
+        (
+          incoming().diff(existing()).affectedKeys().hasOnly(['floorPriceEth', 'maxBidEth', 'discountBps', 'status', 'updatedAt']) ||
+          isAdmin()
+        );
+      allow delete: if isValidId(targetId) && isVerifiedUser() && (existing().userId == request.auth.uid || isAdmin());
     }
 
     // AuditLog Validation (Immutable Append-Only Audit Trail)
     function isValidAuditLog(data) {
       return data.keys().hasAll(['logId', 'userId', 'eventType', 'summary', 'createdAt']) &&
         data.keys().hasOnly(['logId', 'userId', 'eventType', 'summary', 'details', 'createdAt']) &&
-        data.logId is string && data.logId.size() <= 64 &&
-        data.userId is string && data.userId == request.auth.uid &&
-        data.eventType in ['CircuitBreakerTripped', 'AcquisitionExecuted', 'OracleSync', 'SecurityRedaction'] &&
-        data.summary is string && data.summary.size() <= 512 &&
-        data.createdAt is string && data.createdAt.size() <= 64;
+        data.logId is string && data.logId.size() > 0 && data.logId.size() <= 64 && data.logId.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.userId is string && data.userId.size() > 0 && data.userId.size() <= 128 && data.userId.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.userId == request.auth.uid &&
+        data.eventType in ['CircuitBreakerTripped', 'AcquisitionExecuted', 'OracleSync', 'SecurityRedaction', 'NansenSignalAlert', 'RelayerCycleExecuted'] &&
+        data.summary is string && data.summary.size() > 0 && data.summary.size() <= 512 &&
+        (!('details' in data) || (data.details is string && data.details.size() <= 4096)) &&
+        data.createdAt is string && data.createdAt.size() > 0 && data.createdAt.size() <= 64;
     }
 
     match /audit_logs/{logId} {
-      allow get: if isSignedIn() && resource.data.userId == request.auth.uid;
-      allow list: if isSignedIn() && resource.data.userId == request.auth.uid;
-      allow create: if isSignedIn() && isValidId(logId) && isValidAuditLog(incoming());
+      allow get: if isValidId(logId) && isSignedIn() && (resource.data.userId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (resource.data.userId == request.auth.uid || isAdmin());
+      allow create: if isValidId(logId) && isVerifiedUser() && isValidAuditLog(incoming());
       allow update, delete: if false; // Strict audit immutability
     }
 
@@ -92,22 +134,30 @@ service cloud.firestore {
     function isValidWorkspaceSync(data) {
       return data.keys().hasAll(['syncId', 'userId', 'service', 'title', 'status', 'createdAt']) &&
         data.keys().hasOnly(['syncId', 'userId', 'service', 'title', 'externalId', 'status', 'createdAt']) &&
-        data.syncId is string && data.syncId.size() <= 64 &&
-        data.userId is string && data.userId == request.auth.uid &&
-        data.service in ['drive', 'sheets', 'gmail'] &&
-        data.title is string && data.title.size() <= 256 &&
-        data.status is string && data.status.size() <= 64 &&
-        data.createdAt is string && data.createdAt.size() <= 64;
+        data.syncId is string && data.syncId.size() > 0 && data.syncId.size() <= 64 && data.syncId.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.userId is string && data.userId.size() > 0 && data.userId.size() <= 128 && data.userId.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.userId == request.auth.uid &&
+        data['service'] in ['drive', 'sheets', 'gmail'] &&
+        data.title is string && data.title.size() > 0 && data.title.size() <= 256 &&
+        (!('externalId' in data) || (data.externalId is string && data.externalId.size() <= 256)) &&
+        data.status is string && data.status.size() > 0 && data.status.size() <= 64 &&
+        data.createdAt is string && data.createdAt.size() > 0 && data.createdAt.size() <= 64;
     }
 
     match /workspace_syncs/{syncId} {
-      allow get: if isSignedIn() && resource.data.userId == request.auth.uid;
-      allow list: if isSignedIn() && resource.data.userId == request.auth.uid;
-      allow create: if isSignedIn() && isValidId(syncId) && isValidWorkspaceSync(incoming());
-      allow update: if isSignedIn() && isValidId(syncId) && isValidWorkspaceSync(incoming()) &&
+      allow get: if isValidId(syncId) && isSignedIn() && (resource.data.userId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (resource.data.userId == request.auth.uid || isAdmin());
+      allow create: if isValidId(syncId) && isVerifiedUser() && isValidWorkspaceSync(incoming());
+      allow update: if isValidId(syncId) && isVerifiedUser() && (existing().userId == request.auth.uid || isAdmin()) &&
+        isValidWorkspaceSync(incoming()) &&
         incoming().userId == existing().userId &&
-        incoming().createdAt == existing().createdAt;
-      allow delete: if isSignedIn() && existing().userId == request.auth.uid;
+        incoming().syncId == existing().syncId &&
+        incoming().createdAt == existing().createdAt &&
+        (
+          incoming().diff(existing()).affectedKeys().hasOnly(['status', 'externalId']) ||
+          isAdmin()
+        );
+      allow delete: if isValidId(syncId) && isVerifiedUser() && (existing().userId == request.auth.uid || isAdmin());
     }
   }
 }

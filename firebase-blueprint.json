@@ -5,13 +5,13 @@
       "description": "User profile and configuration for EdgeScout",
       "type": "object",
       "properties": {
-        "userId": { "type": "string" },
-        "email": { "type": "string" },
-        "displayName": { "type": "string" },
+        "userId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "maxLength": 256 },
+        "displayName": { "type": "string", "maxLength": 100 },
         "role": { "type": "string", "enum": ["user", "admin"] },
         "notificationsEnabled": { "type": "boolean" },
-        "createdAt": { "type": "string", "format": "date-time" },
-        "updatedAt": { "type": "string", "format": "date-time" }
+        "createdAt": { "type": "string", "format": "date-time", "maxLength": 64 },
+        "updatedAt": { "type": "string", "format": "date-time", "maxLength": 64 }
       },
       "required": ["userId", "email", "role", "createdAt"]
     },
@@ -20,17 +20,17 @@
       "description": "NFT or asset target monitored by EdgeScout",
       "type": "object",
       "properties": {
-        "targetId": { "type": "string" },
-        "userId": { "type": "string" },
-        "collection": { "type": "string" },
-        "tokenId": { "type": "string" },
-        "artist": { "type": "string" },
-        "floorPriceEth": { "type": "string" },
-        "maxBidEth": { "type": "string" },
-        "discountBps": { "type": "string" },
+        "targetId": { "type": "string", "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "collection": { "type": "string", "maxLength": 128 },
+        "tokenId": { "type": "string", "maxLength": 32, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "artist": { "type": "string", "maxLength": 128 },
+        "floorPriceEth": { "type": "string", "maxLength": 32 },
+        "maxBidEth": { "type": "string", "maxLength": 32 },
+        "discountBps": { "type": "string", "maxLength": 16 },
         "status": { "type": "string", "enum": ["MONITORING", "ACQUIRED", "FROZEN"] },
-        "createdAt": { "type": "string", "format": "date-time" },
-        "updatedAt": { "type": "string", "format": "date-time" }
+        "createdAt": { "type": "string", "format": "date-time", "maxLength": 64 },
+        "updatedAt": { "type": "string", "format": "date-time", "maxLength": 64 }
       },
       "required": ["targetId", "userId", "collection", "tokenId", "status", "createdAt"]
     },
@@ -39,12 +39,22 @@
       "description": "Immutable on-chain or off-chain audit logs for risk alerts and trades",
       "type": "object",
       "properties": {
-        "logId": { "type": "string" },
-        "userId": { "type": "string" },
-        "eventType": { "type": "string", "enum": ["CircuitBreakerTripped", "AcquisitionExecuted", "OracleSync", "SecurityRedaction"] },
-        "summary": { "type": "string" },
-        "details": { "type": "string" },
-        "createdAt": { "type": "string", "format": "date-time" }
+        "logId": { "type": "string", "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "eventType": {
+          "type": "string",
+          "enum": [
+            "CircuitBreakerTripped",
+            "AcquisitionExecuted",
+            "OracleSync",
+            "SecurityRedaction",
+            "NansenSignalAlert",
+            "RelayerCycleExecuted"
+          ]
+        },
+        "summary": { "type": "string", "maxLength": 512 },
+        "details": { "type": "string", "maxLength": 4096 },
+        "createdAt": { "type": "string", "format": "date-time", "maxLength": 64 }
       },
       "required": ["logId", "userId", "eventType", "summary", "createdAt"]
     },
@@ -53,13 +63,13 @@
       "description": "Record of exports or alerts to Google Drive, Sheets, or Gmail",
       "type": "object",
       "properties": {
-        "syncId": { "type": "string" },
-        "userId": { "type": "string" },
+        "syncId": { "type": "string", "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "service": { "type": "string", "enum": ["drive", "sheets", "gmail"] },
-        "title": { "type": "string" },
-        "externalId": { "type": "string" },
-        "status": { "type": "string" },
-        "createdAt": { "type": "string", "format": "date-time" }
+        "title": { "type": "string", "maxLength": 256 },
+        "externalId": { "type": "string", "maxLength": 256 },
+        "status": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "format": "date-time", "maxLength": 64 }
       },
       "required": ["syncId", "userId", "service", "title", "status", "createdAt"]
     }
