@@ -126,13 +126,6 @@ export default function App() {
           />
         )}
 
-        {activeTab === "workspace" && (
-          <WorkspaceHub
-            beginnerMode={beginnerMode}
-            circuitBreakerActive={circuitBreakerActive}
-          />
-        )}
-
         {activeTab === "security" && (
           <SecurityBench beginnerMode={beginnerMode} />
         )}
