@@ -21,6 +21,7 @@ import {
   SpreadsheetInfo,
   GmailMessage
 } from "../services/googleWorkspace";
+import { formatSignedUSD } from "../simulation/edgescoutSimulation";
 import {
   Cloud,
   Database,
@@ -183,7 +184,7 @@ Network: Optimism Mainnet (OP Stack, Chain ID: 10)
    - Guaranteed Margin Spread: ${(currentFloorEth * 0.2).toFixed(4)} ETH (20.00%)
 
 2. SMART MONEY RISK & RELAYER TELEMETRY:
-   - Smart Money Netflow: $${netflowUSD.toLocaleString()} USD
+   - Smart Money Netflow: ${formatSignedUSD(netflowUSD)} USD
    - Risk Threshold Ceiling: -$25,000 USD Outflow
    - Circuit Breaker Status: ${circuitBreakerActive ? "TRIPPED (LOCKED)" : "OPERATIONAL (SAFE)"}
    - Interlock State: ${circuitBreakerActive ? "Acquisitions Reverting on-chain" : "Ready for Execution"}
@@ -224,7 +225,7 @@ Network: Optimism Mainnet (OP Stack, Chain ID: 10)
 Target: Ry Hawthorne '_404/LostLayer' #4041
 Spot Floor: ${currentFloorEth} ETH
 80% Max Bid Ceiling: ${(currentFloorEth * 0.8).toFixed(4)} ETH (20% discount secured)
-Netflow: $${netflowUSD.toLocaleString()} USD
+Netflow: ${formatSignedUSD(netflowUSD)} USD
 Circuit Breaker State: ${circuitBreakerActive ? "TRIPPED / LOCKED" : "NORMAL / OPERATIONAL"}
 Network: Optimism OP Stack (Chain ID: 10)
 

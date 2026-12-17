@@ -93,7 +93,7 @@ export interface NansenSignalSummary {
   smartMoneyHoldersCount: number;
   smartMoneyOwnershipPct: number;
   whaleClusterCount: number;
-  signalStrength: "STRONG_BULLISH" | "ACCUMULATION" | "NEUTRAL" | "HIGH_RISK_OUTFLOW" | "CRITICAL_DUMP";
+  signalStrength: "STRONG_BULLISH" | "ACCUMULATION" | "NEUTRAL" | "WARNING_OUTFLOW" | "HIGH_RISK_OUTFLOW" | "CRITICAL_DUMP";
   lastUpdated: number;
   activeKeyMasked: string;
   poolKeyIndex: number;

@@ -10,6 +10,7 @@
     "preview": "vite preview",
     "compile": "hardhat --config hardhat.config.cjs compile",
     "test:contracts": "hardhat --config hardhat.config.cjs test",
+    "test:sim": "tsx --test test/edgescoutSimulation.test.ts",
     "deploy:op": "hardhat --config hardhat.config.cjs run scripts/deploy.js --network optimism",
     "relayer": "node scripts/scanNodeRelayer.js",
     "oracle": "node scripts/visionPricerOracle.js",

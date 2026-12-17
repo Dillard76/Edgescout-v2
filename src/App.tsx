@@ -12,13 +12,10 @@ import { TestRunner } from "./components/TestRunner";
 import { BeginnerGuide } from "./components/BeginnerGuide";
 import { CodeExplorer } from "./components/CodeExplorer";
 import { WorkspaceHub } from "./components/WorkspaceHub";
-import { BlockchainEvent } from "./types";
-import { auth, saveAuditLogToFirestore, AuditEventType } from "./services/firebase";
+import { SimulationProvider, useSimulation } from "./simulation/SimulationContext";
 
-export default function App() {
-  const [circuitBreakerActive, setCircuitBreakerActive] = useState<boolean>(false);
-  const [floorPriceEth, setFloorPriceEth] = useState<number>(3.40);
-  const [netflowUSD, setNetflowUSD] = useState<number>(-142500);
+function AppShell() {
+  const { state } = useSimulation();
   const [beginnerMode, setBeginnerModeState] = useState<boolean>(() => {
     try {
       return localStorage.getItem("edgescout_beginner_mode") === "true";
@@ -37,117 +34,39 @@ export default function App() {
     }
   };
 
-  // Initial event log
-  const [events, setEvents] = useState<BlockchainEvent[]>([
-    {
-      id: "evt-init-1",
-      eventName: "SecuritySanitizationVerified",
-      data: {
-        payloadHash: "0x8fae9680327f2fbe8e469399996e3927f91753767f40176df2314a51e592fcfb",
-        status: "Option A Regex Redaction Verified",
-      },
-      timestamp: "12:00:00 PM",
-      txHash: "0xa1e7492c10bdfa338290e21bc5991492040182410bc441094892041284910248",
-    },
-    {
-      id: "evt-init-2",
-      eventName: "MarketSignalArchived",
-      data: {
-        namespace: "market_signals",
-        tokenId: 4041,
-        floorPriceWei: "3400000000000000000",
-        maxBidWei: "2720000000000000000",
-        discountEnforced: "20.00% (8000 BPS)",
-      },
-      timestamp: "12:00:01 PM",
-      txHash: "0xb791240185918239014819481902481092840912481902840192840192840192",
-    },
-  ]);
-
-  const handleEmitEvent = (event: BlockchainEvent) => {
-    setEvents((prev) => [event, ...prev].slice(0, 100));
-
-    // Persist key operational events to Firestore when authenticated
-    if (auth.currentUser?.emailVerified) {
-      const eventMap: Record<BlockchainEvent["eventName"], AuditEventType> = {
-        CircuitBreakerTripped: "CircuitBreakerTripped",
-        AcquisitionExecuted: "AcquisitionExecuted",
-        MarketSignalArchived: "OracleSync",
-        SecuritySanitizationVerified: "SecurityRedaction",
-        RelayerCycleExecuted: "RelayerCycleExecuted",
-      };
-      const auditType = eventMap[event.eventName];
-      if (auditType && event.eventName !== "SecuritySanitizationVerified") {
-        void saveAuditLogToFirestore({
-          logId: event.id,
-          eventType: auditType,
-          summary: `${event.eventName}: ${event.data?.reason || event.data?.purchasePriceEth || `Token #${event.data?.tokenId || 4041}`}`,
-          details: JSON.stringify(event.data).slice(0, 4096),
-        }).catch(() => {
-          // Do not block real-time telemetry stream if Firestore quota/network fails
-        });
-      }
-    }
-  };
-
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col font-sans selection:bg-indigo-500/30">
-      {/* Header */}
       <Header
-        circuitBreakerActive={circuitBreakerActive}
+        circuitBreakerActive={state.circuitBreakerActive}
         beginnerMode={beginnerMode}
         setBeginnerMode={setBeginnerMode}
         activeTab={activeTab}
         setActiveTab={setActiveTab}
       />
 
-      {/* Main Content Area */}
       <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-6">
-        {activeTab === "command" && (
-          <CommandCenter
-            beginnerMode={beginnerMode}
-            circuitBreakerActive={circuitBreakerActive}
-            setCircuitBreakerActive={setCircuitBreakerActive}
-            onEmitEvent={handleEmitEvent}
-            events={events}
-            initialFloorEth={floorPriceEth}
-            initialNetflowUSD={netflowUSD}
-            onFloorPriceChange={setFloorPriceEth}
-            onNetflowChange={setNetflowUSD}
-          />
-        )}
+        {activeTab === "command" && <CommandCenter beginnerMode={beginnerMode} />}
 
         {activeTab === "workspace" && (
           <WorkspaceHub
             beginnerMode={beginnerMode}
-            currentFloorEth={floorPriceEth}
-            circuitBreakerActive={circuitBreakerActive}
-            netflowUSD={netflowUSD}
+            currentFloorEth={state.floorPriceEth}
+            circuitBreakerActive={state.circuitBreakerActive}
+            netflowUSD={state.netflowUSD}
           />
         )}
 
-        {activeTab === "security" && (
-          <SecurityBench beginnerMode={beginnerMode} />
-        )}
+        {activeTab === "security" && <SecurityBench beginnerMode={beginnerMode} />}
 
-        {activeTab === "memory" && (
-          <PineconeExplorer beginnerMode={beginnerMode} />
-        )}
+        {activeTab === "memory" && <PineconeExplorer beginnerMode={beginnerMode} />}
 
-        {activeTab === "tests" && (
-          <TestRunner beginnerMode={beginnerMode} />
-        )}
+        {activeTab === "tests" && <TestRunner beginnerMode={beginnerMode} />}
 
-        {activeTab === "guide" && (
-          <BeginnerGuide />
-        )}
+        {activeTab === "guide" && <BeginnerGuide />}
 
-        {activeTab === "code" && (
-          <CodeExplorer beginnerMode={beginnerMode} />
-        )}
+        {activeTab === "code" && <CodeExplorer beginnerMode={beginnerMode} />}
       </main>
 
-      {/* Production Operations Footer */}
       <footer className="bg-slate-900 border-t border-slate-800/80 py-6 text-xs text-slate-400">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 space-y-4">
           <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
@@ -169,7 +88,7 @@ export default function App() {
                 Breaker: <strong className="text-amber-400">-$25k USD Outflow / 3+ Whales</strong>
               </span>
               <span className="text-slate-400">
-                Fallback: <strong className="text-indigo-400">gemini-3.8-flash ➔ 3.5-flash ➔ 3-flash-preview</strong>
+                Fallback: <strong className="text-indigo-400">gemini-3.8-flash -&gt; 3.5-flash -&gt; 3-flash-preview</strong>
               </span>
             </div>
           </div>
@@ -189,5 +108,13 @@ export default function App() {
         </div>
       </footer>
     </div>
+  );
+}
+
+export default function App() {
+  return (
+    <SimulationProvider>
+      <AppShell />
+    </SimulationProvider>
   );
 }

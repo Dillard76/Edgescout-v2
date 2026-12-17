@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from "react";
+import React, { useEffect, useMemo } from "react";
 import {
   ResponsiveContainer,
   ComposedChart,
@@ -8,21 +8,16 @@ import {
   YAxis,
   Tooltip,
   ReferenceLine,
-  CartesianGrid
+  CartesianGrid,
 } from "recharts";
 import {
   TrendingUp,
   TrendingDown,
   Sparkles,
-  Radio,
   Play,
   Pause,
   Clock,
-  ShieldCheck,
-  DollarSign,
-  Maximize2,
-  RefreshCw,
-  Info
+  Info,
 } from "lucide-react";
 
 interface FloorPricePoint {
@@ -37,60 +32,57 @@ interface FloorPricePoint {
 
 interface FloorPriceTrendChartProps {
   currentFloorEth: number;
-  onFloorChange?: (newFloor: number) => void;
+  onFloorChange?: (newFloor: number, recordLearning?: boolean) => void;
   beginnerMode: boolean;
+  isLiveStreaming: boolean;
+  onToggleLiveStreaming: () => void;
+  liveJitter: number;
+  onTickJitter: (delta: number) => void;
+  lastSyncTime: string;
 }
 
 export const FloorPriceTrendChart: React.FC<FloorPriceTrendChartProps> = ({
   currentFloorEth,
   onFloorChange,
   beginnerMode,
+  isLiveStreaming,
+  onToggleLiveStreaming,
+  liveJitter,
+  onTickJitter,
+  lastSyncTime,
 }) => {
-  const [isLiveStreaming, setIsLiveStreaming] = useState<boolean>(true);
-  const [lastSyncTime, setLastSyncTime] = useState<string>("Just now");
-  const [liveJitter, setLiveJitter] = useState<number>(0);
-  const [ticksCount, setTicksCount] = useState<number>(0);
-
-  // Generate 24-hour historical baseline curve for Ry Hawthorne #4041
-  // Historical pattern: minor dip 14h ago to ~3.15 ETH, steady recovery to ~3.40 ETH spot
-  const historicalBase = useMemo<Array<{ hour: number; time: string; offset: number; volume: number }>>(() => {
+  const historicalBase = useMemo<
+    Array<{ hour: number; time: string; offset: number; volume: number }>
+  >(() => {
     return [
       { hour: -24, time: "-24h", offset: -0.15, volume: 4.2 },
       { hour: -22, time: "-22h", offset: -0.12, volume: 3.8 },
       { hour: -20, time: "-20h", offset: -0.08, volume: 5.1 },
       { hour: -18, time: "-18h", offset: -0.05, volume: 4.6 },
       { hour: -16, time: "-16h", offset: -0.18, volume: 8.4 },
-      { hour: -14, time: "-14h", offset: -0.25, volume: 11.2 }, // Local 24h dip
-      { hour: -12, time: "-12h", offset: -0.20, volume: 7.9 },
+      { hour: -14, time: "-14h", offset: -0.25, volume: 11.2 },
+      { hour: -12, time: "-12h", offset: -0.2, volume: 7.9 },
       { hour: -10, time: "-10h", offset: -0.14, volume: 6.3 },
-      { hour: -8,  time: "-8h",  offset: -0.08, volume: 5.5 },
-      { hour: -6,  time: "-6h",  offset: -0.02, volume: 6.8 },
-      { hour: -4,  time: "-4h",  offset: +0.06, volume: 7.4 },
-      { hour: -2,  time: "-2h",  offset: +0.03, volume: 5.9 },
-      { hour: -1,  time: "-1h",  offset: -0.01, volume: 4.8 },
-      { hour: 0,   time: "Now",  offset: 0.00,  volume: 3.2 },
+      { hour: -8, time: "-8h", offset: -0.08, volume: 5.5 },
+      { hour: -6, time: "-6h", offset: -0.02, volume: 6.8 },
+      { hour: -4, time: "-4h", offset: +0.06, volume: 7.4 },
+      { hour: -2, time: "-2h", offset: +0.03, volume: 5.9 },
+      { hour: -1, time: "-1h", offset: -0.01, volume: 4.8 },
+      { hour: 0, time: "Now", offset: 0.0, volume: 3.2 },
     ];
   }, []);
 
-  // Periodic micro-fluctuation simulation (useEffect hook)
   useEffect(() => {
     if (!isLiveStreaming) return;
 
     const interval = setInterval(() => {
-      // Micro-oscillation: random fluctuation between -0.02 and +0.02 ETH
       const delta = (Math.random() - 0.5) * 0.03;
-      setLiveJitter((prev) => {
-        const next = Math.max(-0.08, Math.min(0.08, prev + delta));
-        return parseFloat(next.toFixed(4));
-      });
-      setLastSyncTime(new Date().toLocaleTimeString());
-      setTicksCount((c) => c + 1);
+      onTickJitter(delta);
     }, 4000);
 
     return () => clearInterval(interval);
-  }, [isLiveStreaming]);
+  }, [isLiveStreaming, onTickJitter]);
 
-  // Combined dataset incorporating user slider input and live micro-jitter
   const chartData = useMemo<FloorPricePoint[]>(() => {
     const effectiveSpot = currentFloorEth + liveJitter;
 
@@ -102,7 +94,6 @@ export const FloorPriceTrendChart: React.FC<FloorPriceTrendChartProps> = ({
         floorVal = parseFloat(effectiveSpot.toFixed(4));
         isNow = true;
       } else {
-        // Scale historical points relative to current floor
         const calculated = currentFloorEth + point.offset;
         floorVal = parseFloat(Math.max(1.0, calculated).toFixed(4));
       }
@@ -126,7 +117,6 @@ export const FloorPriceTrendChart: React.FC<FloorPriceTrendChartProps> = ({
   const activeCeiling = chartData[chartData.length - 1].ceiling;
   const activeSavings = chartData[chartData.length - 1].savings;
 
-  // 24h High, Low, and % Change calculation
   const floorValues = chartData.map((d) => d.floor);
   const high24h = Math.max(...floorValues);
   const low24h = Math.min(...floorValues);
@@ -135,17 +125,16 @@ export const FloorPriceTrendChart: React.FC<FloorPriceTrendChartProps> = ({
   const change24hPercent = ((change24hEth / open24h) * 100).toFixed(2);
   const isPositive = change24hEth >= 0;
 
-  // Custom Recharts Tooltip
   const CustomTooltip = ({ active, payload }: any) => {
     if (active && payload && payload.length) {
       const data = payload[0].payload as FloorPricePoint;
-      const ethPriceUSD = 3400; // Reference valuation rate
+      const ethPriceUSD = 3400;
       const floorUSD = Math.round(data.floor * ethPriceUSD);
       const ceilingUSD = Math.round(data.ceiling * ethPriceUSD);
       const savingsUSD = Math.round(data.savings * ethPriceUSD);
 
       return (
-        <div className="bg-slate-950/95 border border-slate-800 p-3 rounded-xl shadow-2xl backdrop-blur-md text-xs font-mono space-y-2 min-w-[210px]">
+        <div className="bg-slate-950/95 border border-slate-800 p-3 rounded-xl shadow-2xl backdrop-blur-md text-xs font-mono tabular-nums space-y-2 min-w-[210px]">
           <div className="flex items-center justify-between pb-1.5 border-b border-slate-800">
             <span className="text-slate-400 font-semibold flex items-center space-x-1.5">
               <Clock className="w-3.5 h-3.5 text-indigo-400" />
@@ -163,7 +152,7 @@ export const FloorPriceTrendChart: React.FC<FloorPriceTrendChartProps> = ({
               <span className="text-white font-bold">{data.floor.toFixed(4)} ETH</span>
             </div>
             <div className="text-[10px] text-slate-500 text-right">
-              ≈ ${floorUSD.toLocaleString()} USD
+              ≈ ${floorUSD.toLocaleString("en-US")} USD
             </div>
 
             <div className="flex justify-between items-center pt-1 border-t border-slate-900">
@@ -174,12 +163,14 @@ export const FloorPriceTrendChart: React.FC<FloorPriceTrendChartProps> = ({
               <span className="text-emerald-300 font-bold">{data.ceiling.toFixed(4)} ETH</span>
             </div>
             <div className="text-[10px] text-slate-500 text-right">
-              ≈ ${ceilingUSD.toLocaleString()} USD
+              ≈ ${ceilingUSD.toLocaleString("en-US")} USD
             </div>
 
             <div className="flex justify-between items-center pt-1 border-t border-slate-900 text-amber-300 font-semibold text-[11px]">
               <span>EdgeScout 20% Spread:</span>
-              <span>+{data.savings.toFixed(4)} ETH (${savingsUSD})</span>
+              <span>
+                +{data.savings.toFixed(4)} ETH (${savingsUSD.toLocaleString("en-US")})
+              </span>
             </div>
           </div>
         </div>
@@ -190,19 +181,18 @@ export const FloorPriceTrendChart: React.FC<FloorPriceTrendChartProps> = ({
 
   return (
     <div className="bg-slate-900 border border-slate-800 rounded-xl p-5 shadow-lg space-y-4">
-      {/* Header and Controls */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-slate-800">
         <div className="flex items-center space-x-3">
           <div className="p-2.5 rounded-xl bg-indigo-500/10 text-indigo-400 border border-indigo-500/20">
             <Sparkles className="w-5 h-5" />
           </div>
           <div>
-            <div className="flex items-center space-x-2">
+            <div className="flex flex-wrap items-center gap-2">
               <h3 className="text-white font-bold text-sm tracking-tight">
-                #4041 Floor Price Trend & 80% Valuation Corridor
+                #4041 Floor Price Trend &amp; 80% Valuation Corridor
               </h3>
-              <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-slate-800 text-indigo-300 border border-indigo-500/30">
-                Ry Hawthorne '_404/LostLayer'
+              <span className="text-[11px] font-mono text-indigo-300">
+                · Ry Hawthorne '_404/LostLayer'
               </span>
             </div>
             <p className="text-xs text-slate-400">
@@ -211,9 +201,7 @@ export const FloorPriceTrendChart: React.FC<FloorPriceTrendChartProps> = ({
           </div>
         </div>
 
-        {/* Live Controls */}
         <div className="flex flex-wrap items-center gap-2">
-          {/* Live Periodic Ticking Badge */}
           <div className="flex items-center space-x-1.5 px-2.5 py-1 rounded-lg bg-slate-950 border border-slate-800 text-[11px] font-mono">
             <span
               className={`w-2 h-2 rounded-full ${
@@ -225,7 +213,8 @@ export const FloorPriceTrendChart: React.FC<FloorPriceTrendChartProps> = ({
             </span>
             <button
               type="button"
-              onClick={() => setIsLiveStreaming(!isLiveStreaming)}
+              onClick={onToggleLiveStreaming}
+              aria-label={isLiveStreaming ? "Pause Floor Price Stream" : "Resume Floor Price Stream"}
               className="ml-1 text-slate-400 hover:text-white p-0.5 rounded transition-colors"
               title={isLiveStreaming ? "Pause Live Price Updates" : "Resume Live Price Updates"}
             >
@@ -233,7 +222,6 @@ export const FloorPriceTrendChart: React.FC<FloorPriceTrendChartProps> = ({
             </button>
           </div>
 
-          {/* 24h Trend Badge */}
           <div
             className={`px-2.5 py-1 rounded-lg border text-[11px] font-mono font-semibold flex items-center space-x-1 ${
               isPositive
@@ -247,60 +235,48 @@ export const FloorPriceTrendChart: React.FC<FloorPriceTrendChartProps> = ({
         </div>
       </div>
 
-      {/* Beginner Explanation */}
       {beginnerMode && (
         <div className="bg-slate-800/80 p-3 rounded-lg border border-slate-700/70 text-xs text-slate-300 leading-relaxed flex items-start space-x-2.5">
           <Info className="w-4 h-4 text-indigo-400 shrink-0 mt-0.5" />
           <div>
             <span className="font-semibold text-indigo-300 block mb-0.5">
-              💡 Understanding the Valuation Corridor:
+              Understanding the Valuation Corridor
             </span>
             <span>
-              The <strong>purple line</strong> is the market floor price for Ry Hawthorne token #4041 over the last 24 hours. The <strong>green line</strong> is the maximum price EdgeScout is legally permitted to bid (exactly 80% of the floor). The shaded gap between the lines represents the <strong>guaranteed 20% discount</strong> you lock in on acquisition.
+              The <strong>purple line</strong> tracks the market floor price for Ry Hawthorne token #4041. The <strong>green line</strong> is the maximum price EdgeScout is permitted to bid (80% of floor).
             </span>
           </div>
         </div>
       )}
 
-      {/* 4 Metric Badges */}
       <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
-        {/* Metric 1: Live Spot Floor */}
         <div className="p-3 rounded-xl bg-slate-950 border border-slate-800 space-y-1">
           <span className="text-[11px] text-slate-400 block">Live Spot Floor (Now)</span>
-          <div className="text-lg font-bold font-mono text-white flex items-center space-x-1">
+          <div className="text-lg font-bold font-mono tabular-nums text-white flex items-center space-x-1">
             <span>{activeSpot.toFixed(4)} ETH</span>
           </div>
-          <span className="text-[10px] text-slate-500 block font-mono">
-            Sync: {lastSyncTime}
-          </span>
+          <span className="text-[10px] text-slate-500 block font-mono">Sync: {lastSyncTime}</span>
         </div>
 
-        {/* Metric 2: 80% Max Target Ceiling */}
         <div className="p-3 rounded-xl bg-slate-950 border border-slate-800 space-y-1">
           <span className="text-[11px] text-slate-400 block">Contract Ceiling (80%)</span>
-          <div className="text-lg font-bold font-mono text-emerald-400">
+          <div className="text-lg font-bold font-mono tabular-nums text-emerald-400">
             {activeCeiling.toFixed(4)} ETH
           </div>
-          <span className="text-[10px] text-emerald-500/80 block font-mono">
-            8000 BPS Strictly Enforced
-          </span>
+          <span className="text-[10px] text-emerald-500/80 block font-mono">8000 BPS Strictly Enforced</span>
         </div>
 
-        {/* Metric 3: Guaranteed 20% Spread */}
         <div className="p-3 rounded-xl bg-slate-950 border border-slate-800 space-y-1">
           <span className="text-[11px] text-slate-400 block">Enforced Discount</span>
-          <div className="text-lg font-bold font-mono text-indigo-400">
+          <div className="text-lg font-bold font-mono tabular-nums text-indigo-400">
             20.00% (-{activeSavings.toFixed(4)} ETH)
           </div>
-          <span className="text-[10px] text-slate-500 block">
-            Guaranteed Margin Cushion
-          </span>
+          <span className="text-[10px] text-slate-500 block">Guaranteed Margin Cushion</span>
         </div>
 
-        {/* Metric 4: 24h High / Low Range */}
         <div className="p-3 rounded-xl bg-slate-950 border border-slate-800 space-y-1">
           <span className="text-[11px] text-slate-400 block">24h Price Range</span>
-          <div className="text-sm font-bold font-mono text-slate-200">
+          <div className="text-sm font-bold font-mono tabular-nums text-slate-200">
             {low24h.toFixed(2)} - {high24h.toFixed(2)} ETH
           </div>
           <span className="text-[10px] text-slate-500 block font-mono">
@@ -309,7 +285,6 @@ export const FloorPriceTrendChart: React.FC<FloorPriceTrendChartProps> = ({
         </div>
       </div>
 
-      {/* Main Recharts Area */}
       <div className="w-full bg-slate-950/60 border border-slate-800/80 rounded-xl p-3 space-y-2">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between text-[11px] text-slate-400 font-mono px-1">
           <span className="text-slate-300 font-medium">24-Hour Price Action vs. 80% Bid Ceiling</span>
@@ -339,66 +314,44 @@ export const FloorPriceTrendChart: React.FC<FloorPriceTrendChartProps> = ({
                 </linearGradient>
               </defs>
               <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" vertical={false} />
-              <XAxis
-                dataKey="time"
-                stroke="#64748b"
-                fontSize={10}
-                tickLine={false}
-              />
+              <XAxis dataKey="time" stroke="#64748b" fontSize={10} tickLine={false} />
               <YAxis
                 stroke="#64748b"
                 fontSize={10}
                 tickLine={false}
-                domain={[(dataMin: number) => Math.max(0, parseFloat((dataMin - 0.2).toFixed(2))), (dataMax: number) => parseFloat((dataMax + 0.2).toFixed(2))]}
-                tickFormatter={(val) => `${val.toFixed(2)} Ξ`}
+                domain={[
+                  (dataMin: number) => Math.max(0, parseFloat((dataMin - 0.2).toFixed(2))),
+                  (dataMax: number) => parseFloat((dataMax + 0.2).toFixed(2)),
+                ]}
+                tickFormatter={(val) => `${val.toFixed(2)} ETH`}
               />
               <Tooltip content={<CustomTooltip />} />
-              
-              {/* Active Spot Reference Line */}
               <ReferenceLine
                 y={activeSpot}
                 stroke="#6366f1"
                 strokeDasharray="2 2"
                 strokeOpacity={0.6}
                 label={{
-                  value: `Spot ${activeSpot.toFixed(2)}Ξ`,
+                  value: `Spot ${activeSpot.toFixed(2)}`,
                   fill: "#818cf8",
                   fontSize: 9,
-                  position: "insideTopLeft"
+                  position: "insideTopLeft",
                 }}
               />
-
-              {/* Active 80% Ceiling Reference Line */}
               <ReferenceLine
                 y={activeCeiling}
                 stroke="#10b981"
                 strokeDasharray="3 3"
                 strokeOpacity={0.8}
                 label={{
-                  value: `Ceiling ${activeCeiling.toFixed(2)}Ξ`,
+                  value: `Ceiling ${activeCeiling.toFixed(2)}`,
                   fill: "#34d399",
                   fontSize: 9,
-                  position: "insideBottomRight"
+                  position: "insideBottomRight",
                 }}
               />
-
-              {/* Shaded Area for Floor */}
-              <Area
-                type="monotone"
-                dataKey="floor"
-                fill="url(#floorAreaGradient)"
-                stroke="none"
-              />
-
-              {/* Shaded Area for Ceiling */}
-              <Area
-                type="monotone"
-                dataKey="ceiling"
-                fill="url(#ceilingAreaGradient)"
-                stroke="none"
-              />
-
-              {/* Floor Price Line */}
+              <Area type="monotone" dataKey="floor" fill="url(#floorAreaGradient)" stroke="none" />
+              <Area type="monotone" dataKey="ceiling" fill="url(#ceilingAreaGradient)" stroke="none" />
               <Line
                 type="monotone"
                 dataKey="floor"
@@ -408,8 +361,6 @@ export const FloorPriceTrendChart: React.FC<FloorPriceTrendChartProps> = ({
                 dot={{ r: 2, fill: "#818cf8" }}
                 activeDot={{ r: 5, stroke: "#6366f1", strokeWidth: 2 }}
               />
-
-              {/* Ceiling Price Line */}
               <Line
                 type="monotone"
                 dataKey="ceiling"
@@ -425,7 +376,6 @@ export const FloorPriceTrendChart: React.FC<FloorPriceTrendChartProps> = ({
         </div>
       </div>
 
-      {/* Scenario Presets Bar */}
       {onFloorChange && (
         <div className="flex flex-wrap items-center justify-between gap-2 pt-2 text-xs">
           <span className="text-slate-400 text-[11px] font-medium">
@@ -434,24 +384,24 @@ export const FloorPriceTrendChart: React.FC<FloorPriceTrendChartProps> = ({
           <div className="flex flex-wrap gap-1.5">
             <button
               type="button"
-              onClick={() => onFloorChange(3.10)}
-              className="py-1 px-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-indigo-300 border border-slate-700 text-[11px] transition-colors"
+              onClick={() => onFloorChange(3.1, true)}
+              className="py-1 px-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-indigo-300 border border-slate-700 text-[11px] transition-colors whitespace-nowrap shrink-0"
             >
-              📉 Dip to 3.10 ETH
+              Dip to 3.10 ETH
             </button>
             <button
               type="button"
-              onClick={() => onFloorChange(3.40)}
-              className="py-1 px-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-indigo-300 border border-slate-700 text-[11px] transition-colors"
+              onClick={() => onFloorChange(3.4, true)}
+              className="py-1 px-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-indigo-300 border border-slate-700 text-[11px] transition-colors whitespace-nowrap shrink-0"
             >
-              ⚖️ Baseline 3.40 ETH
+              Baseline 3.40 ETH
             </button>
             <button
               type="button"
-              onClick={() => onFloorChange(3.85)}
-              className="py-1 px-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-indigo-300 border border-slate-700 text-[11px] transition-colors"
+              onClick={() => onFloorChange(3.85, true)}
+              className="py-1 px-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-indigo-300 border border-slate-700 text-[11px] transition-colors whitespace-nowrap shrink-0"
             >
-              📈 Rally to 3.85 ETH
+              Rally to 3.85 ETH
             </button>
           </div>
         </div>
