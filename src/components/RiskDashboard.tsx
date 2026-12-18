@@ -12,6 +12,7 @@ import {
   Play,
   Pause,
   Key,
+  RotateCcw,
 } from "lucide-react";
 import {
   ResponsiveContainer,
@@ -24,7 +25,11 @@ import {
   CartesianGrid,
 } from "recharts";
 import {
+  AdaptiveWarningState,
+  ConfidenceAssessment,
+  DerivedRiskMetrics,
   PresetKey,
+  WeeklyScorecard,
   deriveRiskMetrics,
   formatSignedUSD,
   snapNetflowStep,
@@ -42,6 +47,11 @@ interface RiskDashboardProps {
   onToggleLiveStreaming: () => void;
   lastSyncTime: string;
   updateCount: number;
+  metrics?: DerivedRiskMetrics;
+  weeklyScorecard: WeeklyScorecard;
+  adaptiveWarning: AdaptiveWarningState;
+  confidence: ConfidenceAssessment;
+  onResetWarningBaseline: () => void;
   onSelectPreset: (preset: PresetKey) => void;
   onUpdateNetflow?: (netflow: number, whales: number) => void;
 }
@@ -57,12 +67,30 @@ export const RiskDashboard: React.FC<RiskDashboardProps> = ({
   onToggleLiveStreaming,
   lastSyncTime,
   updateCount,
+  metrics: providedMetrics,
+  weeklyScorecard,
+  adaptiveWarning,
+  confidence,
+  onResetWarningBaseline,
   onSelectPreset,
   onUpdateNetflow,
 }) => {
   const metrics = useMemo(
-    () => deriveRiskMetrics(netflowUSD, whaleClusterCount, thresholdUSD),
-    [netflowUSD, whaleClusterCount, thresholdUSD]
+    () =>
+      providedMetrics ??
+      deriveRiskMetrics(
+        netflowUSD,
+        whaleClusterCount,
+        thresholdUSD,
+        adaptiveWarning.warningThresholdPct
+      ),
+    [
+      providedMetrics,
+      netflowUSD,
+      whaleClusterCount,
+      thresholdUSD,
+      adaptiveWarning.warningThresholdPct,
+    ]
   );
 
   const {
@@ -72,16 +100,19 @@ export const RiskDashboard: React.FC<RiskDashboardProps> = ({
     safetyBuffer,
     isApproachingThreshold,
     isBreached,
+    warningThresholdPct,
+    warningOutflowUSD,
   } = metrics;
 
   const isLocked = isBreached || circuitBreakerActive;
+  const warnKLabel = `-$${(warningOutflowUSD / 1000).toFixed(1)}k`;
+  const warningZonePctWidth = Math.max(0, 100 - warningThresholdPct);
 
   // Periodic live simulation jitter (preserves lifted pause state across tab navigation)
   useEffect(() => {
     if (!isLiveStreaming || !onUpdateNetflow) return;
 
     const timer = setInterval(() => {
-      // Simulate real-time continuous market drift in $100 increments (-$500 to +$400 USD)
       const stepOffset = (Math.floor(Math.random() * 10) - 5) * 100;
       const updatedNetflow = snapNetflowStep(netflowUSD + stepOffset);
       onUpdateNetflow(updatedNetflow, whaleClusterCount);
@@ -111,14 +142,13 @@ export const RiskDashboard: React.FC<RiskDashboardProps> = ({
   } else if (isApproachingThreshold) {
     statusBadge = {
       color: "bg-amber-500/20 text-amber-300 border-amber-500/40",
-      label: "WARNING: APPROACHING $25,000 THRESHOLD",
+      label: `WARNING: OUTFLOW >= ${warningThresholdPct}% WARN THRESHOLD`,
       icon: AlertTriangle,
       barColor: "bg-amber-500",
       lineColor: "#f59e0b",
     };
   }
 
-  // Generate 24-hour historical trend points ending smoothly at current netflowUSD
   const hours24Data = useMemo(() => {
     const historicalOffsets = [
       8500, 6200, 9400, 4100, 1500, -1800, -3200, -2100, 3400, 5800,
@@ -164,7 +194,7 @@ export const RiskDashboard: React.FC<RiskDashboardProps> = ({
             className={`text-sm font-bold ${
               outMag > thresholdUSD
                 ? "text-rose-400"
-                : outMag >= 17500
+                : outMag >= warningOutflowUSD
                 ? "text-amber-400"
                 : "text-emerald-400"
             }`}
@@ -174,8 +204,10 @@ export const RiskDashboard: React.FC<RiskDashboardProps> = ({
           <div className="text-[10px] text-slate-400 pt-1 border-t border-slate-800">
             {outMag > thresholdUSD ? (
               <span className="text-rose-400 font-semibold">Trip Zone (Exceeds -$25k)</span>
-            ) : outMag >= 17500 ? (
-              <span className="text-amber-400 font-semibold">Warning Zone (Approaching -$25k)</span>
+            ) : outMag >= warningOutflowUSD ? (
+              <span className="text-amber-400 font-semibold">
+                Warning Zone (&gt;= {warningThresholdPct}% / -{`$${warningOutflowUSD.toLocaleString("en-US")}`})
+              </span>
             ) : (
               <span className="text-emerald-400 font-semibold">Safe Zone</span>
             )}
@@ -262,7 +294,7 @@ export const RiskDashboard: React.FC<RiskDashboardProps> = ({
               Live Telemetry &amp; Circuit Breaker Simulation
             </span>
             <span>
-              Safe (-$8,000, 1 whale) and Warning (-$21,500, 2 whales) keep flows below the $25,000 outflow / 3-whale trip ceiling and clear a latched breaker. Breach (-$142,500, 3 whales) trips the emergency breaker and locks the contract.
+              Safe (-$8,000, 1 whale) and Warning (-$21,500, 2 whales) keep flows below the $25,000 outflow / 3-whale trip ceiling and clear a latched breaker. Breach (-$142,500, 3 whales) trips the emergency breaker and locks the contract. Adaptive learning adjusts only the early Warning sensitivity (55%–85%), never the hard $25,000 breaker limit.
             </span>
           </div>
         </div>
@@ -304,21 +336,21 @@ export const RiskDashboard: React.FC<RiskDashboardProps> = ({
           </div>
         </div>
 
-        {/* Metric 2: Circuit Breaker Threshold */}
+        {/* Metric 2: Hard Circuit Breaker Limit */}
         <div className="p-4 rounded-xl bg-slate-950 border border-slate-800 space-y-1">
           <div className="flex items-center justify-between text-slate-400 text-xs">
-            <span>Safety Threshold</span>
-            <span className="text-amber-400 text-[11px] font-mono">Aggressive</span>
+            <span>Hard Safety Limit</span>
+            <span className="text-rose-300 text-[11px] font-mono">Fixed</span>
           </div>
           <div className="text-xl font-bold font-mono tabular-nums text-white">
             ${thresholdUSD.toLocaleString("en-US")} USD
           </div>
           <span className="text-[11px] text-slate-500 block">
-            Outflow &gt; $25,000 or 3+ whales
+            Outflow &gt; $25,000 or 3+ whales (immutable)
           </span>
         </div>
 
-        {/* Metric 3: Safety Cushion / Buffer Remaining (Uncapped / Signed) */}
+        {/* Metric 3: Safety Cushion / Buffer Remaining */}
         <div className="p-4 rounded-xl bg-slate-950 border border-slate-800 space-y-1">
           <div className="flex items-center justify-between text-slate-400 text-xs">
             <span>Safety Buffer</span>
@@ -375,6 +407,152 @@ export const RiskDashboard: React.FC<RiskDashboardProps> = ({
         </div>
       </div>
 
+      {/* Integrated Weekly Risk Radar Score, Calibrated Confidence & Adaptive Warning */}
+      <div
+        data-testid="weekly-risk-radar-scorecard"
+        className="p-4 rounded-xl bg-slate-950 border border-slate-800 space-y-4"
+      >
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-3 border-b border-slate-800/80">
+          <div>
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <h4 className="font-semibold text-white">Weekly Risk Radar Score</h4>
+              <span className="text-slate-600" aria-hidden="true">·</span>
+              <span className="text-slate-400 font-mono text-[11px]">Rolling Last 7 Days</span>
+              <span className="text-slate-600" aria-hidden="true">·</span>
+              <span
+                data-testid="weekly-trend-label"
+                className={`font-mono text-[11px] font-medium ${
+                  weeklyScorecard.trendDirection === "improving"
+                    ? "text-emerald-400"
+                    : weeklyScorecard.trendDirection === "declining"
+                    ? "text-rose-400"
+                    : weeklyScorecard.trendDirection === "steady"
+                    ? "text-indigo-300"
+                    : "text-slate-400"
+                }`}
+              >
+                Trend: {weeklyScorecard.trendLabel}
+              </span>
+            </div>
+            <p className="text-[11px] text-slate-400 mt-0.5">
+              Weekly scoring calibrates current Risk Radar confidence and early-warning sensitivity without altering the fixed $25,000 circuit breaker.
+            </p>
+          </div>
+
+          <button
+            type="button"
+            data-testid="reset-warning-baseline-btn"
+            onClick={onResetWarningBaseline}
+            disabled={!adaptiveWarning.isAdapted}
+            aria-disabled={!adaptiveWarning.isAdapted}
+            title={
+              adaptiveWarning.isAdapted
+                ? `Reset warning threshold back to ${adaptiveWarning.baselineWarningPct}% baseline`
+                : `Warning threshold is already at ${adaptiveWarning.baselineWarningPct}% baseline`
+            }
+            className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-xs font-medium inline-flex items-center space-x-1.5 transition-colors disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap shrink-0 self-start sm:self-auto"
+          >
+            <RotateCcw className="w-3.5 h-3.5 text-amber-400" />
+            <span>Reset Warning to Baseline ({adaptiveWarning.baselineWarningPct}%)</span>
+          </button>
+        </div>
+
+        {/* Scorecard KPIs (Clean Hairline Grid — No Card Sandwich) */}
+        <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-4 font-mono tabular-nums text-xs">
+          <div>
+            <span className="text-[11px] font-sans text-slate-400 block">7d Predictions</span>
+            <span data-testid="weekly-predictions-count" className="text-base font-bold text-white block mt-0.5">
+              {weeklyScorecard.predictionsCount}
+            </span>
+            <span className="text-[10px] font-sans text-slate-500">
+              {weeklyScorecard.scoredCount} scored · {weeklyScorecard.pendingCount} pending
+            </span>
+          </div>
+
+          <div>
+            <span className="text-[11px] font-sans text-slate-400 block">7d Accuracy</span>
+            <span data-testid="weekly-accuracy" className="text-base font-bold text-emerald-400 block mt-0.5">
+              {weeklyScorecard.accuracyPct !== null ? `${weeklyScorecard.accuracyPct}%` : "N/A"}
+            </span>
+            <span className="text-[10px] font-sans text-slate-500">
+              {weeklyScorecard.confirmedCount}/{weeklyScorecard.scoredCount} confirmed
+            </span>
+          </div>
+
+          <div>
+            <span className="text-[11px] font-sans text-slate-400 block">7d Brier Score</span>
+            <span data-testid="weekly-brier" className="text-base font-bold text-indigo-300 block mt-0.5">
+              {weeklyScorecard.brierScore !== null ? weeklyScorecard.brierScore.toFixed(3) : "N/A"}
+            </span>
+            <span className="text-[10px] font-sans text-slate-500">Lower is better (0.000 best)</span>
+          </div>
+
+          <div>
+            <span className="text-[11px] font-sans text-slate-400 block">7d Helpful Rate</span>
+            <span className="text-base font-bold text-slate-100 block mt-0.5">
+              {weeklyScorecard.helpfulRatePct !== null ? `${weeklyScorecard.helpfulRatePct}%` : "N/A"}
+            </span>
+            <span className="text-[10px] font-sans text-slate-500">Operator feedback</span>
+          </div>
+
+          <div>
+            <span className="text-[11px] font-sans text-slate-400 block">7d Avg Confidence</span>
+            <span className="text-base font-bold text-slate-100 block mt-0.5">
+              {weeklyScorecard.avgConfidencePct !== null ? `${weeklyScorecard.avgConfidencePct}%` : "N/A"}
+            </span>
+            <span className="text-[10px] font-sans text-slate-500">Logged predictions</span>
+          </div>
+
+          <div>
+            <span className="text-[11px] font-sans text-slate-400 block">Warning Threshold</span>
+            <span
+              data-testid="adaptive-warning-pct"
+              className={`text-base font-bold block mt-0.5 ${
+                adaptiveWarning.isAdapted ? "text-amber-400" : "text-white"
+              }`}
+            >
+              {adaptiveWarning.warningThresholdPct}%
+            </span>
+            <span className="text-[10px] font-sans text-slate-500">
+              ${adaptiveWarning.warningThresholdUSD.toLocaleString("en-US")} vs {adaptiveWarning.baselineWarningPct}% base
+            </span>
+          </div>
+
+          <div>
+            <span className="text-[11px] font-sans text-slate-400 block">Current Confidence</span>
+            <span
+              data-testid="radar-confidence-value"
+              className={`text-base font-bold block mt-0.5 ${
+                confidence.insufficientData
+                  ? "text-amber-300"
+                  : confidence.level === "High"
+                  ? "text-emerald-400"
+                  : confidence.level === "Medium"
+                  ? "text-indigo-300"
+                  : "text-rose-400"
+              }`}
+            >
+              {confidence.confidencePct}% · {confidence.level}
+            </span>
+            <span className="text-[10px] font-sans text-slate-500">
+              {confidence.insufficientData ? "Limited data" : "Calibrated signal"}
+            </span>
+          </div>
+        </div>
+
+        {/* Plain-language Confidence & Adaptive Warning Rationales */}
+        <div className="pt-3 border-t border-slate-800/80 grid grid-cols-1 lg:grid-cols-2 gap-3 text-[11px] text-slate-300 leading-relaxed">
+          <div data-testid="radar-confidence-rationale">
+            <span className="text-slate-400 font-semibold">Confidence Rationale: </span>
+            <span>{confidence.rationale}</span>
+          </div>
+          <div data-testid="adaptive-warning-explanation">
+            <span className="text-amber-300 font-semibold">Warning Sensitivity: </span>
+            <span>{adaptiveWarning.explanation}</span>
+          </div>
+        </div>
+      </div>
+
       {/* 24-Hour Netflow Trend Line Chart */}
       <div className="p-4 rounded-xl bg-slate-950 border border-slate-800 space-y-3">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
@@ -385,14 +563,14 @@ export const RiskDashboard: React.FC<RiskDashboardProps> = ({
               · Hourly Telemetry · {updateCount} Live Updates
             </span>
           </div>
-          <div className="flex items-center space-x-3 text-[11px] font-mono">
+          <div className="flex items-center space-x-3 text-[11px] font-mono tabular-nums">
             <span className="flex items-center space-x-1.5 text-amber-400">
               <span className="w-2 h-0.5 border-b border-dashed border-amber-400 inline-block" />
-              <span>Warn (-$17.5k)</span>
+              <span>Warn ({warnKLabel} · {warningThresholdPct}%)</span>
             </span>
             <span className="flex items-center space-x-1.5 text-rose-400">
               <span className="w-2 h-0.5 border-b border-dashed border-rose-400 inline-block" />
-              <span>Trip (-$25k)</span>
+              <span>Trip (-$25k Fixed)</span>
             </span>
           </div>
         </div>
@@ -422,11 +600,11 @@ export const RiskDashboard: React.FC<RiskDashboardProps> = ({
                 }}
               />
               <ReferenceLine
-                y={-17500}
+                y={-warningOutflowUSD}
                 stroke="#f59e0b"
                 strokeDasharray="3 3"
                 label={{
-                  value: "-$17.5k WARN",
+                  value: `${warnKLabel} WARN`,
                   fill: "#f59e0b",
                   fontSize: 9,
                   position: "insideTopRight",
@@ -460,32 +638,46 @@ export const RiskDashboard: React.FC<RiskDashboardProps> = ({
         </div>
 
         <div className="relative w-full h-4 bg-slate-800 rounded-full overflow-hidden flex">
-          <div className="w-[70%] h-full border-r border-slate-700/60 relative" title="Safe Zone ($0 - $17,500)" />
-          <div className="w-[30%] h-full bg-amber-500/10 relative" title="Warning Zone ($17,500 - $25,000)" />
+          <div
+            className="h-full border-r border-slate-700/60 relative"
+            style={{ width: `${warningThresholdPct}%` }}
+            title={`Safe Zone ($0 - $${warningOutflowUSD.toLocaleString("en-US")})`}
+          />
+          <div
+            className="h-full bg-amber-500/10 relative"
+            style={{ width: `${warningZonePctWidth}%` }}
+            title={`Warning Zone ($${warningOutflowUSD.toLocaleString("en-US")} - $${thresholdUSD.toLocaleString("en-US")})`}
+          />
           <div
             className={`absolute top-0 left-0 h-full transition-all duration-300 ${statusBadge.barColor}`}
             style={{ width: `${Math.min(100, percentUsed)}%` }}
           />
         </div>
 
-        <div className="flex justify-between text-[10px] font-mono text-slate-500">
+        <div className="flex justify-between text-[10px] font-mono text-slate-500 tabular-nums">
           <span>$0 (Inflow/Neutral)</span>
           <span className="text-emerald-500/80">$10,000 (Safe)</span>
-          <span className="text-amber-400 font-bold">$17,500 (Warning Zone)</span>
-          <span className="text-rose-400 font-bold">$25,000 (Circuit Breaker Trip)</span>
+          <span className="text-amber-400 font-bold">
+            ${warningOutflowUSD.toLocaleString("en-US")} (Warning {warningThresholdPct}%)
+          </span>
+          <span className="text-rose-400 font-bold">$25,000 (Hard Breaker Limit)</span>
         </div>
       </div>
 
       {/* Warning Alert Banner */}
       {!isLocked && isApproachingThreshold && (
-        <div className="p-4 rounded-xl bg-amber-500/10 border border-amber-500/40 text-amber-200 text-xs flex items-start space-x-3">
+        <div
+          data-testid="radar-warning-banner"
+          className="p-4 rounded-xl bg-amber-500/10 border border-amber-500/40 text-amber-200 text-xs flex items-start space-x-3"
+        >
           <AlertTriangle className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
           <div className="space-y-1">
             <span className="font-bold text-amber-300 block text-sm">
-              WARNING STATUS: Outflow Approaching $25,000 Risk Threshold
+              WARNING STATUS: Outflow Reached {warningThresholdPct}% Warning Threshold ($
+              {warningOutflowUSD.toLocaleString("en-US")} USD)
             </span>
             <p className="text-amber-200/90 leading-relaxed">
-              Smart money netflows are at <strong>{formatSignedUSD(netflowUSD)} USD</strong> ({percentUsed}% of limit), leaving{" "}
+              Smart money netflows are at <strong>{formatSignedUSD(netflowUSD)} USD</strong> ({percentUsed}% of $25,000 hard limit), leaving{" "}
               <strong>${Math.max(0, safetyBuffer).toLocaleString("en-US")} USD</strong> buffer before tripping the emergency circuit breaker.
             </p>
           </div>
@@ -564,3 +756,4 @@ export const RiskDashboard: React.FC<RiskDashboardProps> = ({
     </div>
   );
 };
+

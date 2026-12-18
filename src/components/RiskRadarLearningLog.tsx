@@ -9,8 +9,10 @@ import {
   ShieldAlert,
   ShieldCheck,
   MessageSquare,
+  RotateCcw,
 } from "lucide-react";
 import {
+  AdaptiveWarningState,
   LearningFeedback,
   LearningSummary,
   RiskLearningEntry,
@@ -20,14 +22,24 @@ import {
 interface RiskRadarLearningLogProps {
   entries: RiskLearningEntry[];
   summary: LearningSummary;
+  adaptiveWarning?: AdaptiveWarningState;
+  onResetWarningBaseline?: () => void;
   beginnerMode?: boolean;
   onRateOutcome: (id: string, feedback: LearningFeedback, note?: string) => void;
   onClearLog: () => void;
 }
 
+const DIRECTION_LABELS: Record<RiskLearningEntry["predictedDirection"], string> = {
+  NORMAL_FLOW: "Normal Flow",
+  CAUTION_OUTFLOW: "Caution Outflow",
+  ADVERSE_BREACH: "Adverse Breach",
+};
+
 export const RiskRadarLearningLog: React.FC<RiskRadarLearningLogProps> = ({
   entries,
   summary,
+  adaptiveWarning,
+  onResetWarningBaseline,
   beginnerMode = false,
   onRateOutcome,
   onClearLog,
@@ -61,75 +73,141 @@ export const RiskRadarLearningLog: React.FC<RiskRadarLearningLogProps> = ({
               Risk Radar Simulation Learning Log
             </h3>
             <p className="text-xs text-slate-400 mt-0.5">
-              Local browser journal of simulated outcomes and operator accuracy feedback (stored strictly in{" "}
-              <code className="text-slate-300">localStorage</code>; never alters thresholds or calls external APIs).
+              Local browser journal of simulation predictions, Brier scoring, and bounded warning calibration (stored strictly in{" "}
+              <code className="text-slate-300">localStorage</code>; hard $25k / 3-whale breaker limits never change).
             </p>
           </div>
         </div>
 
-        <button
-          type="button"
-          onClick={onClearLog}
-          disabled={entries.length === 0}
-          className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-xs font-medium flex items-center space-x-1.5 transition-colors disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap shrink-0 self-start sm:self-auto"
-        >
-          <Trash2 className="w-3.5 h-3.5 text-rose-400" />
-          <span>Clear Log</span>
-        </button>
+        <div className="flex items-center gap-2 self-start sm:self-auto shrink-0">
+          {adaptiveWarning && onResetWarningBaseline && (
+            <button
+              type="button"
+              onClick={onResetWarningBaseline}
+              disabled={!adaptiveWarning.isAdapted}
+              aria-disabled={!adaptiveWarning.isAdapted}
+              className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-xs font-medium inline-flex items-center space-x-1.5 transition-colors disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap shrink-0"
+            >
+              <RotateCcw className="w-3.5 h-3.5 text-amber-400" />
+              <span>Reset Warning ({adaptiveWarning.baselineWarningPct}%)</span>
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={onClearLog}
+            disabled={entries.length === 0}
+            className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-xs font-medium flex items-center space-x-1.5 transition-colors disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap shrink-0"
+          >
+            <Trash2 className="w-3.5 h-3.5 text-rose-400" />
+            <span>Clear Log</span>
+          </button>
+        </div>
       </div>
 
       {beginnerMode && (
         <div className="bg-slate-800/70 border border-slate-700/60 rounded-lg p-3 text-xs text-slate-300 leading-relaxed">
-          Every preset, inflow sweep, whale dump, manual breaker trip/reset, and floor shift is logged here with predicted risk vs. actual contract state. Rate each outcome as Helpful/Accurate or Inaccurate to track simulation alignment locally.
+          Each prediction records probability, confidence, and market inputs. Pending outcomes wait for a following step or your rating and never count as misses. Once 5+ outcomes are scored, Warning threshold sensitivity adapts slightly (55%–85%) while keeping the $25,000 hard breaker immutable.
         </div>
       )}
 
-      {/* Summary Counts & Local Confidence Display */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+      {/* Prediction Score & Summary Strip */}
+      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
         <div className="p-3.5 rounded-xl bg-slate-950 border border-slate-800 space-y-1">
-          <span className="text-[11px] text-slate-400 block">Outcomes Recorded</span>
-          <span className="text-lg font-bold font-mono tabular-nums text-white block">
-            {summary.total}
+          <span className="text-[11px] text-slate-400 block">Prediction Score</span>
+          <span
+            data-testid="log-avg-prediction-score"
+            className="text-lg font-bold font-mono tabular-nums text-indigo-300 block"
+          >
+            {summary.avgPredictionScore !== null
+              ? `${Math.round(summary.avgPredictionScore * 100)}%`
+              : "N/A"}
           </span>
-          <span className="text-[11px] text-slate-500 font-mono">
-            {summary.rated} rated · {summary.unrated} unrated
+          <span className="text-[11px] text-slate-500 font-mono tabular-nums">
+            1 - Brier · {summary.scoredCount} scored
           </span>
         </div>
 
         <div className="p-3.5 rounded-xl bg-slate-950 border border-slate-800 space-y-1">
-          <span className="text-[11px] text-slate-400 block">Helpful / Accurate</span>
-          <span className="text-lg font-bold font-mono tabular-nums text-emerald-400 block">
-            {summary.accurate}
+          <span className="text-[11px] text-slate-400 block">Scored / Pending</span>
+          <span
+            data-testid="log-scored-pending"
+            className="text-lg font-bold font-mono tabular-nums text-white block"
+          >
+            {summary.scoredCount} / {summary.pendingCount}
           </span>
-          <span className="text-[11px] text-slate-500">Confirmed predictions</span>
+          <span className="text-[11px] text-slate-500 font-mono tabular-nums">
+            {summary.total} total · pending excluded
+          </span>
         </div>
 
         <div className="p-3.5 rounded-xl bg-slate-950 border border-slate-800 space-y-1">
-          <span className="text-[11px] text-slate-400 block">Inaccurate</span>
-          <span className="text-lg font-bold font-mono tabular-nums text-rose-400 block">
-            {summary.inaccurate}
+          <span className="text-[11px] text-slate-400 block">Accuracy (Hit Rate)</span>
+          <span
+            data-testid="log-accuracy-pct"
+            className="text-lg font-bold font-mono tabular-nums text-emerald-400 block"
+          >
+            {summary.hitRatePct !== null ? `${summary.hitRatePct}%` : "N/A"}
           </span>
-          <span className="text-[11px] text-slate-500">Flagged discrepancies</span>
+          <span className="text-[11px] text-slate-500 font-mono tabular-nums">
+            {summary.confirmedCount} confirmed · {summary.notConfirmedCount} missed
+          </span>
         </div>
 
         <div className="p-3.5 rounded-xl bg-slate-950 border border-slate-800 space-y-1">
-          <span className="text-[11px] text-slate-400 block">Local Confidence Display</span>
-          <span className="text-lg font-bold font-mono tabular-nums text-indigo-300 block">
-            {summary.accuracyPct !== null ? `${summary.accuracyPct}%` : "N/A"}
+          <span className="text-[11px] text-slate-400 block">False-Alarm Rate</span>
+          <span
+            data-testid="log-false-alarm-rate"
+            className="text-lg font-bold font-mono tabular-nums text-amber-400 block"
+          >
+            {summary.falseAlarmRatePct !== null ? `${summary.falseAlarmRatePct}%` : "N/A"}
           </span>
-          <span className="text-[11px] text-slate-400 block truncate" title={summary.confidenceLabel}>
-            {summary.confidenceLabel}
+          <span className="text-[11px] text-slate-500 font-mono tabular-nums">
+            {summary.falseAlarmCount} unconfirmed warning{summary.falseAlarmCount === 1 ? "" : "s"}
+          </span>
+        </div>
+
+        <div className="p-3.5 rounded-xl bg-slate-950 border border-slate-800 space-y-1">
+          <span className="text-[11px] text-slate-400 block">Brier Score</span>
+          <span
+            data-testid="log-brier-score"
+            className="text-lg font-bold font-mono tabular-nums text-slate-100 block"
+          >
+            {summary.avgBrierScore !== null ? summary.avgBrierScore.toFixed(3) : "N/A"}
+          </span>
+          <span className="text-[11px] text-slate-500">Lower is better (0.000 ideal)</span>
+        </div>
+
+        <div className="p-3.5 rounded-xl bg-slate-950 border border-slate-800 space-y-1">
+          <span className="text-[11px] text-slate-400 block">Feedback Ratings</span>
+          <span className="text-lg font-bold font-mono tabular-nums text-slate-100 block">
+            {summary.accurate} / {summary.inaccurate}
+          </span>
+          <span className="text-[11px] text-slate-500 font-mono tabular-nums">
+            Helpful / Not helpful ({summary.unrated} unrated)
           </span>
         </div>
       </div>
+
+      {/* Adaptive Threshold Explanation Bar */}
+      {adaptiveWarning && (
+        <div className="px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-800 text-xs text-slate-300 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+          <div>
+            <span className="font-semibold text-amber-300 mr-1.5">Adaptive Warning Calibration:</span>
+            <span>{adaptiveWarning.explanation}</span>
+          </div>
+          <span className="font-mono tabular-nums text-[11px] text-slate-400 shrink-0">
+            Scored calibration: {summary.confidenceLabel}
+          </span>
+        </div>
+      )}
 
       {/* Accuracy by Scenario Breakdown */}
       {summary.byScenario.length > 0 && (
         <div className="p-3.5 rounded-xl bg-slate-950 border border-slate-800 space-y-2.5">
           <div className="flex items-center justify-between text-xs">
-            <span className="font-semibold text-slate-200">Accuracy by Scenario</span>
+            <span className="font-semibold text-slate-200">Prediction Accuracy by Scenario</span>
             <span className="text-[11px] text-slate-500 font-mono">
-              Display-only summary · thresholds remain fixed
+              Scored outcomes &amp; mean Brier · hard breaker limits fixed
             </span>
           </div>
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2">
@@ -141,7 +219,8 @@ export const RiskRadarLearningLog: React.FC<RiskRadarLearningLogProps> = ({
                 <div className="truncate pr-2">
                   <span className="text-slate-200 font-medium block truncate">{stat.label}</span>
                   <span className="text-[10px] text-slate-500">
-                    {stat.accurate}/{stat.accurate + stat.inaccurate} rated ({stat.total} runs)
+                    {stat.scored} scored · {stat.pending} pending · Brier{" "}
+                    {stat.avgBrierScore !== null ? stat.avgBrierScore.toFixed(2) : "--"}
                   </span>
                 </div>
                 <span
@@ -168,58 +247,93 @@ export const RiskRadarLearningLog: React.FC<RiskRadarLearningLogProps> = ({
         <div className="py-8 px-4 rounded-xl bg-slate-950 border border-slate-800 text-center space-y-1">
           <p className="text-xs font-medium text-slate-300">No simulated outcomes logged yet.</p>
           <p className="text-[11px] text-slate-500">
-            Click Safe, Warning, or Breach presets, +Inflow Sweep, -Whale Dump, Trip/Reset Breaker, or Floor Shifts to record outcomes and rate accuracy.
+            Click Safe, Warning, or Breach presets, +Inflow Sweep, -Whale Dump, Trip/Reset Breaker, or Floor Shifts to record predictions and score outcomes.
           </p>
         </div>
       ) : (
         <div className="space-y-2.5 max-h-96 overflow-y-auto pr-1">
           {entries.map((entry) => {
             const isEditingNote = editingNoteId === entry.id;
+            const riskColor =
+              entry.predictedRisk === "CRITICAL"
+                ? "text-rose-400"
+                : entry.predictedRisk === "WARNING"
+                ? "text-amber-400"
+                : "text-emerald-400";
+
+            const outcomeLabel =
+              entry.outcome === "confirmed"
+                ? "Confirmed"
+                : entry.outcome === "not_confirmed"
+                ? "Not Confirmed"
+                : "Pending";
+
+            const outcomeColor =
+              entry.outcome === "confirmed"
+                ? "text-emerald-400"
+                : entry.outcome === "not_confirmed"
+                ? "text-rose-400"
+                : "text-slate-400";
+
             return (
               <div
                 key={entry.id}
+                data-testid="learning-log-entry"
                 className="p-3.5 rounded-xl bg-slate-950 border border-slate-800 space-y-2.5 text-xs"
               >
-                {/* Row Top: Scenario/Action + Timestamp */}
-                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                  <div className="flex flex-wrap items-center gap-2">
+                {/* Row Top: Scenario/Action + Predicted Risk/Prob/Confidence + Outcome + Timestamp */}
+                <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
                     <span className="font-semibold text-white">{entry.actionLabel}</span>
-                    <span className="text-slate-600" aria-hidden="true">
-                      ·
+                    <span className="text-slate-600" aria-hidden="true">·</span>
+                    <span className={`font-mono text-[11px] font-semibold ${riskColor}`}>
+                      {entry.predictedRisk} ({DIRECTION_LABELS[entry.predictedDirection] ?? entry.predictedDirection})
                     </span>
-                    <span
-                      className={`font-mono text-[11px] font-semibold ${
-                        entry.predictedRisk === "CRITICAL"
-                          ? "text-rose-400"
-                          : entry.predictedRisk === "WARNING"
-                          ? "text-amber-400"
-                          : "text-emerald-400"
-                      }`}
-                    >
-                      Predicted: {entry.predictedRisk} ({entry.predictedBias.replace(/_/g, " ")})
+                    <span className="text-slate-600" aria-hidden="true">·</span>
+                    <span className="font-mono tabular-nums text-[11px] text-slate-300">
+                      p={Math.round(entry.predictedProbability * 100)}%
+                    </span>
+                    <span className="text-slate-600" aria-hidden="true">·</span>
+                    <span className="font-mono tabular-nums text-[11px] text-indigo-300">
+                      Confidence {entry.confidencePct}% ({entry.confidenceLevel})
                     </span>
                   </div>
-                  <span className="text-[11px] font-mono tabular-nums text-slate-500 shrink-0">
-                    {entry.timestamp}
-                  </span>
+
+                  <div className="flex items-center gap-2.5 text-[11px] font-mono tabular-nums shrink-0">
+                    <span className={`font-semibold ${outcomeColor}`}>
+                      Outcome: {outcomeLabel}
+                    </span>
+                    <span className="text-slate-600" aria-hidden="true">·</span>
+                    <span className="text-slate-300">
+                      {entry.predictionScore !== null && entry.brierScore !== null
+                        ? `Prediction Score ${Math.round(entry.predictionScore * 100)}% · Brier ${entry.brierScore.toFixed(3)}`
+                        : "Pending (not counted as miss)"}
+                    </span>
+                    <span className="text-slate-600" aria-hidden="true">·</span>
+                    <span className="text-slate-500">{entry.timestamp}</span>
+                  </div>
                 </div>
 
                 {/* Row Middle: Inputs & Actual Simulated Outcome */}
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-2 pt-2 border-t border-slate-800/70 font-mono tabular-nums text-[11px]">
-                  <div className="text-slate-300 space-x-2">
+                  <div className="text-slate-300 flex flex-wrap items-center gap-x-2 gap-y-0.5">
                     <span className="text-slate-500">Inputs:</span>
                     <span>Netflow {formatSignedUSD(entry.inputs.netflowUSD)}</span>
-                    <span className="text-slate-600">·</span>
+                    <span className="text-slate-600" aria-hidden="true">·</span>
+                    <span>{entry.inputs.percentOfLimit}% limit</span>
+                    <span className="text-slate-600" aria-hidden="true">·</span>
                     <span>Whales {entry.inputs.whaleClusterCount}/3</span>
+                    <span className="text-slate-600" aria-hidden="true">·</span>
+                    <span>{entry.inputs.bias.replace(/_/g, " ")}</span>
                     {typeof entry.inputs.floorPriceEth === "number" && (
                       <>
-                        <span className="text-slate-600">·</span>
+                        <span className="text-slate-600" aria-hidden="true">·</span>
                         <span>Floor {entry.inputs.floorPriceEth.toFixed(2)} ETH</span>
                       </>
                     )}
                   </div>
 
-                  <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-slate-300">
+                  <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-slate-300">
                     <span className="text-slate-500">Actual:</span>
                     <span
                       className={`font-semibold inline-flex items-center space-x-1 ${
@@ -241,18 +355,26 @@ export const RiskRadarLearningLog: React.FC<RiskRadarLearningLogProps> = ({
                           : "Breaker Tripped"}
                       </span>
                     </span>
-                    <span className="text-slate-600">·</span>
+                    <span className="text-slate-600" aria-hidden="true">·</span>
                     <span>
                       Buffer {formatSignedUSD(entry.actualOutcome.bufferUSD, { plusForPositive: false })}
                     </span>
-                    <span className="text-slate-600">·</span>
+                    <span className="text-slate-600" aria-hidden="true">·</span>
                     <span className={entry.actualOutcome.buyEnabled ? "text-emerald-400" : "text-rose-400"}>
                       Buy {entry.actualOutcome.buyEnabled ? "Enabled" : "Disabled"}
                     </span>
                   </div>
                 </div>
 
-                {/* Note Display & Feedback Controls */}
+                {/* Stored Confidence Rationale & Outcome Resolution Detail */}
+                <div className="text-[11px] text-slate-400 flex flex-col sm:flex-row sm:items-center justify-between gap-1">
+                  <span className="truncate" title={entry.confidenceRationale}>
+                    Confidence note: {entry.confidenceRationale}
+                  </span>
+                  <span className="text-slate-500 shrink-0">{entry.outcomeReason}</span>
+                </div>
+
+                {/* Feedback Controls */}
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pt-2 border-t border-slate-800/60">
                   <div className="flex items-center flex-wrap gap-2">
                     <button
@@ -272,7 +394,7 @@ export const RiskRadarLearningLog: React.FC<RiskRadarLearningLogProps> = ({
                       }`}
                     >
                       <ThumbsUp className="w-3 h-3" />
-                      <span>Helpful/Accurate</span>
+                      <span>Helpful / Accurate</span>
                     </button>
 
                     <button
@@ -292,7 +414,7 @@ export const RiskRadarLearningLog: React.FC<RiskRadarLearningLogProps> = ({
                       }`}
                     >
                       <ThumbsDown className="w-3 h-3" />
-                      <span>Inaccurate</span>
+                      <span>Not Helpful / Inaccurate</span>
                     </button>
 
                     <button
@@ -319,7 +441,7 @@ export const RiskRadarLearningLog: React.FC<RiskRadarLearningLogProps> = ({
                         <AlertTriangle className="w-3.5 h-3.5" />
                       )}
                       <span>
-                        {entry.feedback === "accurate" ? "Marked Helpful/Accurate" : "Marked Inaccurate"}
+                        {entry.feedback === "accurate" ? "Marked Helpful / Accurate" : "Marked Not Helpful"}
                       </span>
                     </span>
                   )}
@@ -371,3 +493,4 @@ export const RiskRadarLearningLog: React.FC<RiskRadarLearningLogProps> = ({
     </section>
   );
 };
+

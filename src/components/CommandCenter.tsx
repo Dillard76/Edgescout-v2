@@ -41,6 +41,9 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({ beginnerMode }) =>
     metrics,
     learningLog,
     learningSummary,
+    weeklyScorecard,
+    adaptiveWarning,
+    confidence,
     newSignalFlash,
     applyPreset,
     updateNetflowAndWhales,
@@ -48,6 +51,7 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({ beginnerMode }) =>
     simulateNansenEvent,
     tripBreakerManually,
     resetBreakerSafely,
+    resetWarningThresholdToBaseline,
     setFloorPrice,
     tickFloorJitter,
     setRiskRadarStreaming,
@@ -243,6 +247,11 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({ beginnerMode }) =>
         onToggleLiveStreaming={() => setRiskRadarStreaming(!state.riskRadarStreaming)}
         lastSyncTime={state.riskRadarLastSyncTime}
         updateCount={state.riskRadarUpdateCount}
+        metrics={metrics}
+        weeklyScorecard={weeklyScorecard}
+        adaptiveWarning={adaptiveWarning}
+        confidence={confidence}
+        onResetWarningBaseline={resetWarningThresholdToBaseline}
         onSelectPreset={applyPreset}
         onUpdateNetflow={(flow, whales) =>
           updateNetflowAndWhales(flow, whales, { isJitterTick: true })
@@ -253,6 +262,8 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({ beginnerMode }) =>
       <RiskRadarLearningLog
         entries={learningLog}
         summary={learningSummary}
+        adaptiveWarning={adaptiveWarning}
+        onResetWarningBaseline={resetWarningThresholdToBaseline}
         beginnerMode={beginnerMode}
         onRateOutcome={rateLearningOutcome}
         onClearLog={clearLearningLog}
@@ -558,7 +569,7 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({ beginnerMode }) =>
                   ) : metrics.isApproachingThreshold ? (
                     <>
                       <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
-                      <span>Warning: Approaching $25k Threshold</span>
+                      <span>Warning: Reached {metrics.warningThresholdPct}% Warning Threshold</span>
                     </>
                   ) : (
                     <>
